@@ -44,7 +44,9 @@ File listing:
     <li><a href="?working_dir={% if DIR_LIST|length>1 %}{{DIR_LIST[-2].path}}{% else %}{% endif %}&root_dir={{ROOT_DIR}}">..</a></li>
 </ol>
 
-<form name="fileForm" method="post" onsubmit="return validateForm()" enctype="multipart/form-data">
+{% if UPLOAD_ENABLED %}
+<form name="fileForm" method="post" action="?working_dir={{WORKING_DIR|urlencode}}&amp;root_dir=app"
+      onsubmit="return validateForm()" enctype="multipart/form-data">
     <div class="row">
         <div class="col-xs-12">
             Upload files to : app/{% for dir in DIR_LIST %}{{dir.name}}/{% endfor %}
@@ -79,10 +81,9 @@ function validateForm() {
     return true;
 }
 </script>
+{% endif %}
 {% if RESPONSE=='success' %}
 <div class="alert alert-warning" role="alert">Upload succeeded!</div>
-{% elif RESPONSE=='fail' %}
-<div class="alert alert-danger" role="alert">Upload failed!</div>
 {% endif %}
 
 {% endblock %}

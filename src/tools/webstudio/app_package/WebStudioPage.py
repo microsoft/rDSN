@@ -1,14 +1,13 @@
+import base64
+import errno
+import hmac
+import logging
+
 from WebStudioLib import *
 from WebStudioUtil import *
 from WebStudioBase import *
 from WebStudioApi import *
-
-def SafeJoin(base_path, *paths):
-    base_path = os.path.realpath(base_path)
-    target_path = os.path.realpath(os.path.join(base_path, *paths))
-    if target_path != base_path and not target_path.startswith(base_path + os.sep):
-        raise ValueError("invalid path")
-    return target_path
+from WebStudioFiles import ReadWorkspaceFile, SafeJoin, WorkspaceDirectory, WriteWorkspaceFile
 
 class PageMainHandler(BaseHandler):
     def get(self):
@@ -34,114 +33,155 @@ class PageBashHandler(BaseHandler):
     def get(self):
         self.render_template('bash.html')
 
-class PageEditorHandler(BaseHandler):
-    def get(self):
-        params = {}
-        dir = os.getcwd()
-        working_dir = self.request.get('working_dir')
-        file_name = self.request.get('file_name')
-        if file_name != '':
-            read_file = open(os.path.join(dir,working_dir, file_name),'r')
-            content = read_file.read()
-            read_file.close()
-        else:
-            content = ''
+def _file_listing(directory, working_dir):
+    names = os.listdir(directory)
+    parts = working_dir.split('/') if working_dir else []
+    return {
+        'FILES': [name for name in names if os.path.isfile(os.path.join(directory, name))],
+        'FILEFOLDERS': [name for name in names if os.path.isdir(os.path.join(directory, name))],
+        'WORKING_DIR': working_dir,
+        'DIR_LIST': [{'path': '/'.join(parts[:i + 1]), 'name': name}
+                     for i, name in enumerate(parts)],
+    }
 
-        dir_list = []
-        lastPath = ''
-        for d in working_dir.split('/'):
-            if lastPath!='':
-                lastPath += '/'
-            lastPath +=d
-            dir_list.append({'path':lastPath,'name':d})
-        params['FILES'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isfile(os.path.join(dir,working_dir,f))]
-        params['FILEFOLDERS'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isdir(os.path.join(dir,working_dir,f))]
-        params['WORKING_DIR'] = working_dir
-        params['DIR_LIST'] = dir_list
-        params['CONTENT'] = content 
-        params['FILE_NAME'] = file_name 
-        
-        self.render_template('editor.html',params)
-    def post(self):
-        content = self.request.get('content')
-        dir = os.path.dirname(__file__)
+
+class WorkspaceFileHandler(BaseHandler):
+    def _file_error(self, status, message):
+        self.response.set_status(status)
+        self.response.content_type = 'text/plain'
+        self.response.write(message)
+
+    def _require_file_access(self, write=False):
+        password = os.environ.get('DSN_WEBSTUDIO_FILE_PASSWORD')
+        if not password:
+            self._file_error(403, 'WebStudio file editing and uploads are disabled.')
+            return False
+        if not isinstance(password, bytes):
+            password = password.encode('utf-8')
+        expected = base64.b64encode(b'webstudio:' + password)
+        scheme, _, credentials = self.request.headers.get('Authorization', '').partition(' ')
+        if (scheme.lower() != 'basic' or
+                not hmac.compare_digest(credentials.encode('ascii', 'replace'), expected)):
+            self.response.headers['WWW-Authenticate'] = 'Basic realm="WebStudio files"'
+            self._file_error(401, 'Sign in with the WebStudio file password.')
+            return False
+        if write and self.request.headers.get('Origin') != self.request.host_url:
+            self._file_error(403, 'File changes require a same-origin request.')
+            return False
+        return True
+
+    def _workspace_directory(self, working_dir):
+        return WorkspaceDirectory(working_dir, os.path.dirname(GetWebStudioDirPath()))
+
+    def _file_io_error(self, error):
+        if error.errno in (errno.ENOENT, errno.ENOTDIR):
+            self._file_error(404, 'The requested file or directory does not exist.')
+        elif error.errno in (errno.EACCES, errno.EPERM):
+            self._file_error(403, 'The requested file or directory is not accessible.')
+        elif error.errno == errno.EEXIST:
+            self._file_error(409, 'The file already exists. Refresh and try again.')
+        else:
+            logging.exception('WebStudio file operation failed')
+            self._file_error(500, 'The file operation failed.')
+
+
+class PageEditorHandler(WorkspaceFileHandler):
+    def get(self):
+        if not self._require_file_access():
+            return
         working_dir = self.request.get('working_dir')
         file_name = self.request.get('file_name')
-        if file_name != '':
-            write_file = open(os.path.join(dir,working_dir, file_name),'w')
-            write_file.write(content)
-            write_file.close()
-            self.response.write("Successfully saved!")
-        else:
-            self.response.write("No file opened!")
+        try:
+            directory = self._workspace_directory(working_dir)
+            params = _file_listing(directory, working_dir)
+            content = ReadWorkspaceFile(directory, file_name) if file_name else ''
+        except UnicodeError:
+            self._file_error(400, 'The editor can only open UTF-8 text files.')
+            return
+        except ValueError as error:
+            self._file_error(400, str(error))
+            return
+        except (IOError, OSError) as error:
+            self._file_io_error(error)
+            return
+
+        params['CONTENT'] = content
+        params['FILE_NAME'] = file_name
+        self.render_template('editor.html', params)
+
+    def post(self):
+        if not self._require_file_access(write=True):
+            return
+        working_dir = self.request.get('working_dir')
+        file_name = self.request.get('file_name')
+        content = self.request.POST.get('content')
+        if not isinstance(content, (bytes, type(u''))):
+            self._file_error(400, 'Submit the contents of the file as text.')
+            return
+        try:
+            directory = self._workspace_directory(working_dir)
+            if not isinstance(content, bytes):
+                content = content.encode('utf-8')
+            WriteWorkspaceFile(directory, file_name, content)
+        except ValueError as error:
+            self._file_error(400, str(error))
+            return
+        except (IOError, OSError) as error:
+            self._file_io_error(error)
+            return
+        self.response.write('Successfully saved!')
 
 class PageConfigureHandler(BaseHandler):
     def get(self):
         self.render_template_Vue('configure.html')
 
-class PageFileViewHandler(BaseHandler):
-    def get(self):
-        params = {}
-        working_dir = self.request.get('working_dir')
-        root_dir = self.request.get('root_dir')
-        
-        if root_dir == 'local':
-            dir = os.path.dirname(GetWebStudioDirPath()+'/local/')
-        elif root_dir == 'app':
-            dir = os.path.dirname(os.getcwd()+"/")
-        elif root_dir == '':
-            root_dir = 'app'
-            dir = os.path.dirname(os.getcwd()+"/")
-        
+class PageFileViewHandler(WorkspaceFileHandler):
+    def _render_listing(self, directory, working_dir, root_dir, result=None):
+        params = _file_listing(directory, working_dir)
+        params['ROOT_DIR'] = root_dir
+        params['UPLOAD_ENABLED'] = root_dir == 'app' and bool(
+            os.environ.get('DSN_WEBSTUDIO_FILE_PASSWORD'))
+        params['RESPONSE'] = result
+        self.render_template('fileview.html', params)
 
-        try:
-            params['FILES'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isfile(os.path.join(dir,working_dir,f))]
-            params['FILEFOLDERS'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isdir(os.path.join(dir,working_dir,f))]
-        except:
-            self.response.write('Cannot find the specified file path, please check again')
+    def get(self):
+        working_dir = self.request.get('working_dir')
+        root_dir = self.request.get('root_dir') or 'app'
+        if root_dir == 'local':
+            root = os.path.join(GetWebStudioDirPath(), 'local')
+        elif root_dir == 'app':
+            root = os.getcwd()
+        else:
+            self._file_error(400, 'Select an application or local directory.')
             return
 
-        dir_list = []
-        lastPath = ''
-        for d in working_dir.split('/'):
-            if lastPath!='':
-                lastPath += '/'
-            lastPath +=d
-            dir_list.append({'path':lastPath,'name':d})
-        params['WORKING_DIR'] = working_dir
-        params['ROOT_DIR'] = root_dir
-        params['DIR_LIST'] = dir_list
-        
-        self.render_template('fileview.html',params)
-    def post(self):
-        params = {}
-        dir = os.path.dirname(os.getcwd()+"/")
-        working_dir = self.request.get('working_dir')
-        
         try:
-            raw_file = self.request.get('fileToUpload')
-            file_name = self.request.get('file_name')
-            savedFile = open(os.path.join(dir,working_dir,file_name),'wb')
-            savedFile.write(raw_file)
-            savedFile.close()
+            self._render_listing(SafeJoin(root, working_dir), working_dir, root_dir)
+        except ValueError as error:
+            self._file_error(400, str(error))
+        except (IOError, OSError) as error:
+            self._file_io_error(error)
 
-            params['RESPONSE'] = 'success'
-        except:
-            params['RESPONSE'] = 'fail'
-
-        dir_list = []
-        lastPath = ''
-        for d in working_dir.split('/'):
-            if lastPath!='':
-                lastPath += '/'
-            lastPath +=d
-            dir_list.append({'path':lastPath,'name':d})
-        params['FILES'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isfile(os.path.join(dir,working_dir,f))]
-        params['FILEFOLDERS'] = [f for f in os.listdir(os.path.join(dir,working_dir)) if os.path.isdir(os.path.join(dir,working_dir,f))]
-        params['WORKING_DIR'] = working_dir
-        params['DIR_LIST'] = dir_list
-
-        self.render_template('fileview.html',params)
+    def post(self):
+        if not self._require_file_access(write=True):
+            return
+        if self.request.get('root_dir') not in ('', 'app'):
+            self._file_error(400, 'Uploads are only available in the application workspace.')
+            return
+        working_dir = self.request.get('working_dir')
+        try:
+            directory = self._workspace_directory(working_dir)
+            upload = self.request.POST.get('fileToUpload')
+            if not getattr(upload, 'filename', None):
+                self._file_error(400, 'Choose a file to upload.')
+                return
+            WriteWorkspaceFile(directory, self.request.get('file_name'), upload.value,
+                               allow_create=True)
+            self._render_listing(directory, working_dir, 'app', 'success')
+        except ValueError as error:
+            self._file_error(400, str(error))
+        except (IOError, OSError) as error:
+            self._file_io_error(error)
 
 class PageAnalyzerHandler(BaseHandler):
     def get(self):

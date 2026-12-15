@@ -17,13 +17,13 @@
 Current directory:
 <ol class="breadcrumb">
     <li><a href="?working_dir=">root</a></li>
-    {% for dir in DIR_LIST %}<li><a href="?working_dir={{dir.path}}">{{dir.name}}</a></li>{% endfor %}
+    {% for dir in DIR_LIST %}<li><a href="?working_dir={{dir.path|urlencode}}">{{dir.name}}</a></li>{% endfor %}
 </ol>
 File listing:
 <ol class="breadcrumb">
-    {% for filefolder in FILEFOLDERS %}<li><a href="?working_dir={{WORKING_DIR}}{% if WORKING_DIR!='' %}/{% endif %}{{filefolder}}">{{filefolder}}</a></li>{% endfor %}
-    {% for file in FILES %}<li><a href="?file_name={{file}}&working_dir={{WORKING_DIR}}">{{file}}</a></li>{% endfor %}
-    <li><a href="?working_dir={% if DIR_LIST|length>1 %}{{DIR_LIST[-2].path}}{% else %}{% endif %}">..</a></li>
+    {% for filefolder in FILEFOLDERS %}<li><a href="?working_dir={{WORKING_DIR|urlencode}}{% if WORKING_DIR!='' %}/{% endif %}{{filefolder|urlencode}}">{{filefolder}}</a></li>{% endfor %}
+    {% for file in FILES %}<li><a href="?file_name={{file|urlencode}}&amp;working_dir={{WORKING_DIR|urlencode}}">{{file}}</a></li>{% endfor %}
+    <li><a href="?working_dir={% if DIR_LIST|length>1 %}{{DIR_LIST[-2].path|urlencode}}{% endif %}">..</a></li>
 </ol>
 
 <div class="alert alert-warning" role="alert"><result>Press "F10" to save!</result></div>
@@ -32,7 +32,7 @@ File listing:
 <link rel="stylesheet" href="css/solarized.css">
 <script src="js/toml.js"></script>
 <script src="js/vim.js"></script>
-<form><textarea id="code" name="code">
+<form><textarea id="code" name="code" data-file-name="{{FILE_NAME}}" data-working-dir="{{WORKING_DIR}}">
 {{CONTENT}}
 </textarea></form>
 <style>
@@ -42,7 +42,8 @@ File listing:
 }
 </style>
 <script>
-var myCodeMirror = CodeMirror.fromTextArea(document.getElementById("code"), {
+var editor = document.getElementById("code");
+var myCodeMirror = CodeMirror.fromTextArea(editor, {
   mode:  "toml",
   theme: "solarized",
 keyMap : "vim",
@@ -54,10 +55,15 @@ matchBrackets: true,
 });
 myCodeMirror.on("blur", function(){myCodeMirror.save();$("result").html("Press \"F10\" to save!");});
 function saveData() {
-    var content = myCodeMirror.getValue();  
-$.post("editor.html", {content: content,file_name:"{{FILE_NAME}}",working_dir:"{{WORKING_DIR}}"}, function(result){
-            $("result").html(result);
-        });
+    $.post("editor.html", {
+        content: myCodeMirror.getValue(),
+        file_name: editor.getAttribute("data-file-name"),
+        working_dir: editor.getAttribute("data-working-dir")
+    }).done(function(result) {
+        $("result").text(result);
+    }).fail(function(response) {
+        $("result").text(response.responseText || "Could not save the file.");
+    });
 }
 </script>
 
