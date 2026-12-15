@@ -155,7 +155,9 @@ namespace dsn
             "data length is wrong");
 #endif
 
-        if (task_spec::get(msg->local_rpc_code)->rpc_message_crc_required)
+        // A relay rewrites the header even if only the previous hop required CRCs.
+        if (task_spec::get(msg->local_rpc_code)->rpc_message_crc_required ||
+            (header->hdr_crc32 != CRC_INVALID))
         {
             // compute data crc if necessary (only once for the first time)
             if (header->body_crc32 == CRC_INVALID)
@@ -225,6 +227,12 @@ namespace dsn
         // field with no NUL terminator is malformed: reject it here at the trust boundary instead
         // of reading past the field downstream. We validate (not mutate) the received buffer.
         message_header* header = reinterpret_cast<message_header*>(hdr);
+        if ((header->context.u.serialize_format < DSF_THRIFT_BINARY) ||
+            (header->context.u.serialize_format > DSF_JSON))
+        {
+            derror("dsn message header check failed: invalid serialization format");
+            return false;
+        }
         if (memchr(header->rpc_name, '\0', sizeof(header->rpc_name)) == nullptr)
         {
             derror("dsn message header check failed: rpc_name is not null-terminated");

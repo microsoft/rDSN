@@ -52,6 +52,9 @@
 # include <dsn/utility/factory_store.h>
 # include <dsn/tool-api/task_queue.h>
 # include <dsn/cpp/serialization.h>
+# include <dsn/cpp/clientlet.h>
+# include <cstdio>
+# include <cstring>
 # include <set>
 # include <chrono>
 # include <dsn/cpp/layer2_handler.h>
@@ -96,10 +99,31 @@ namespace dsn {
         }
     }
 
-    bool rpc_client_matcher::on_recv_reply(network* net, uint64_t key, message_ex* reply, int delay_ms)
+    namespace
+    {
+        constexpr unsigned int max_forward_hops = 8;
+    }
+
+    void rpc_client_matcher::bind_session(message_ex* request, rpc_session* session)
+    {
+        const auto key = request->header->id;
+        const auto bucket = key % MATCHER_BUCKET_NR;
+        utils::auto_lock< ::dsn::utils::ex_lock_nr_spin> lock(_requests_lock[bucket]);
+        const auto entry = _requests[bucket].find(key);
+        if (entry != _requests[bucket].end() &&
+            (entry->second.resp_task->get_request() == request) &&
+            (entry->second.peer == session->remote_address()))
+        {
+            entry->second.session = session;
+        }
+    }
+
+    bool rpc_client_matcher::on_recv_reply(network* net, uint64_t key, message_ex* reply, int delay_ms,
+                                          rpc_session* session)
     {       
         rpc_response_task* call;
         task* timeout_task;
+        uint64_t deadline_ms;
         int bucket_index = key % MATCHER_BUCKET_NR;
 
         {
@@ -107,9 +131,24 @@ namespace dsn {
             auto it = _requests[bucket_index].find(key);
             if (it != _requests[bucket_index].end())
             {
-                call = it->second.resp_task;
-                timeout_task = it->second.timeout_task;
-                timeout_task->add_ref(); // released below in the same function
+                const auto& entry = it->second;
+                // Stream replies must use the exact outbound session. For datagrams,
+                // the provider supplies the socket peer rather than the wire address.
+                const bool matched = session != nullptr
+                    ? entry.session.get() == session
+                    : (entry.session.get() == nullptr) && (entry.net == net) && (reply != nullptr) &&
+                      (reply->header->from_address == entry.peer) &&
+                      (reply->header->trace_id == entry.trace_id);
+                if (!matched)
+                {
+                    dwarn("discarding reply from an unexpected RPC channel for id %" PRIu64, key);
+                    delete reply;
+                    return false;
+                }
+                call = entry.resp_task;
+                timeout_task = entry.timeout_task;
+                deadline_ms = entry.deadline_ms;
+                timeout_task->add_ref();
                 _requests[bucket_index].erase(it);
             }
             else
@@ -154,119 +193,45 @@ namespace dsn {
 
         // normal reply
         auto err = reply->error();
-
-        // if this is pure client (no server port assigned), we can only do fake forwarding,
-        // in this case, the server will return ERR_FORWARD_TO_OTHERS
+        auto group = ((req->server_address.type() == HOST_TYPE_GROUP) && (spec->grpc_mode == GRPC_TO_LEADER))
+            ? req->server_address.group_address()
+            : nullptr;
         if (err == ERR_FORWARD_TO_OTHERS)
         {
             rpc_address addr;
-            if (::dsn::try_unmarshall((dsn_message_t)reply, addr) != ERR_OK)
+            const auto now = dsn_now_ms();
+            if ((group != nullptr) && (now < deadline_ms) &&
+                (req->header->context.u.forward_hops < max_forward_hops) &&
+                (::dsn::try_unmarshall(reply, addr) == ERR_OK) &&
+                (addr.type() == HOST_TYPE_IPV4) && (addr.port() > MAX_CLIENT_PORT) &&
+                (addr != req->to_address) && group->accept_forwarded_leader(addr))
             {
-                derror("invalid forward reply: failed to decode forward address, trace_id = %016" PRIx64,
-                    reply->header->trace_id);
-                call->set_delay(delay_ms);
-                call->enqueue(ERR_NETWORK_FAILURE, reply);
-            }
-            else
-            {
-            // handle the case of forwarding to itself where addr == req->to_address.
-            dbg_dassert(addr != req->to_address,
-                "impossible forwarding to myself as this only happens when i'm pure client so i don't get a named to_address %s",
-                addr.to_string()
-                );
-
-            // server address side effect
-            switch (req->server_address.type())
-            {
-            case HOST_TYPE_GROUP:
-                switch (spec->grpc_mode)
-                {
-                case GRPC_TO_LEADER:
-                    if (req->server_address.group_address()->is_update_leader_automatically())
-                    {
-                        req->server_address.group_address()->set_leader(addr);
-                    }
-                    break;
-                default:
-                    break;
-                }
-                break;
-            default:
-                // ERR_FORWARD_TO_OTHERS is only expected when we are a pure client
-                // sending to a group leader (see the assertion note above); the fake
-                // forwarding that follows redirects the request to the group's new
-                // leader. reply->error() is attacker-controlled, so an untrusted peer
-                // can also return ERR_FORWARD_TO_OTHERS for a request we sent directly
-                // to a named (non-group) server address. Honoring it would let the peer
-                // redirect the request to an arbitrary address, and the original
-                // "not implemented" assertion here aborted the whole process. Neither is
-                // acceptable: report a network failure to the caller instead of crashing.
-                derror("drop unexpected forward reply for non-group request %s, trace_id = %016" PRIx64,
-                    reply->header->rpc_name,
-                    reply->header->trace_id
-                    );
-                call->set_delay(delay_ms);
-                call->enqueue(ERR_NETWORK_FAILURE, reply);
-                call->release_ref(); // added in on_call
+                req->header->client.timeout_ms = static_cast<int>(deadline_ms - now);
+                ++req->header->context.u.forward_hops;
+                delete reply;
+                _engine->call_ip(addr, req, call, true);
+                call->release_ref();
                 return true;
             }
-
-            // do fake forwarding, reset request_id
-            // TODO(qinzuoyan): reset timeout to new value
-            _engine->call_ip(addr, req, call, true);
-
-            dassert(reply->get_count() == 0,
-                "reply should not be referenced by anybody so far");
-            delete reply;
-            }
+            dwarn("rejected invalid or unauthorized RPC redirect, trace_id = %016" PRIx64,
+                  reply->header->trace_id);
+            err = ERR_NETWORK_FAILURE;
         }
-        else
+        else if ((err == ERR_OK) && reply->header->context.u.is_forwarded && (group != nullptr) &&
+                 (reply->header->from_address.type() == HOST_TYPE_IPV4) &&
+                 (reply->header->from_address.port() > MAX_CLIENT_PORT))
         {
-            // server address side effect
-            if (reply->header->context.u.is_forwarded)
-            {
-                switch (req->server_address.type())
-                {
-                case HOST_TYPE_GROUP:
-                    switch (spec->grpc_mode)
-                    {
-                    case GRPC_TO_LEADER:
-                        if (err == ERR_OK && req->server_address.group_address()->is_update_leader_automatically())
-                        {
-                            req->server_address.group_address()->set_leader(reply->header->from_address);
-                        }
-                        break;
-                    default:
-                        break;
-                    }
-                    break;
-                default:
-                    // A non-group request has no leader to update. context.u.is_forwarded
-                    // is attacker-controlled, so an untrusted peer can set it on a reply
-                    // to a direct (non-group) send; the original "not implemented"
-                    // assertion here aborted the whole process. There is simply no leader
-                    // side effect to apply, so ignore the bit and deliver the reply
-                    // normally below.
-                    break;
-                }
-            }
-
-            call->set_delay(delay_ms);
-
-            // failure injection applied
-            if (!call->enqueue(err, reply))
-            {
-                ddebug("rpc reply %s is dropped (fault inject), trace_id = %016" PRIx64,
-                    reply->header->rpc_name,
-                    reply->header->trace_id
-                    );
-
-                // call network failure model
-                net->inject_drop_message(reply, false);
-            }
+            group->accept_forwarded_leader(reply->header->from_address);
         }
 
-        call->release_ref(); // added in on_call
+        call->set_delay(delay_ms);
+        if (!call->enqueue(err, reply))
+        {
+            ddebug("rpc reply %s is dropped (fault inject), trace_id = %016" PRIx64,
+                   reply->header->rpc_name, reply->header->trace_id);
+            net->inject_drop_message(reply, false);
+        }
+        call->release_ref();
         return true;
     }
 
@@ -275,6 +240,7 @@ namespace dsn {
         rpc_response_task* call;
         int bucket_index = key % MATCHER_BUCKET_NR;        
         uint64_t timeout_ts_ms;
+        const auto now_ts_ms = dsn_now_ms();
         bool resend = false;
 
         {
@@ -284,7 +250,7 @@ namespace dsn {
             {
                 timeout_ts_ms = it->second.timeout_ts_ms;
                 call = it->second.resp_task;
-                if (timeout_ts_ms == 0)
+                if ((timeout_ts_ms <= now_ts_ms) || (call->state() != TASK_STATE_READY))
                 {
                     _requests[bucket_index].erase(it);
                 }
@@ -292,9 +258,6 @@ namespace dsn {
                 // resend is enabled
                 else
                 {
-                    // do it in next check so we can do expensive things
-                    // outside of the lock
-
                     // call may be eliminated from this container and deleted after its execution
                     // we therefore add_ref here
                     call->add_ref();  // released after re-send
@@ -318,34 +281,17 @@ namespace dsn {
             return;
         }
 
-        // prepare resend context and check again
-        uint64_t now_ts_ms = dsn_now_ms();
-
-        // resend when timeout is not yet, and the call is not cancelled
-        // TODO: time overflow
-        resend = (now_ts_ms < timeout_ts_ms && call->state() == TASK_STATE_READY);
-
-        // TODO: memory pool for this task
-        task* new_timeout_task = resend ? new rpc_timeout_task(this, key, call->node()) : nullptr;
+        task* new_timeout_task = new rpc_timeout_task(this, key, call->node());
 
         {
             utils::auto_lock< ::dsn::utils::ex_lock_nr_spin> l(_requests_lock[bucket_index]);
             auto it = _requests[bucket_index].find(key);
-            if (it != _requests[bucket_index].end())
+            if ((it != _requests[bucket_index].end()) && (it->second.resp_task == call))
             {
-                // timeout                
-                if (!resend)
-                {
-                    _requests[bucket_index].erase(it);
-                }
-
-                // resend
-                else
-                {
-                    // reset timeout task
-                    it->second.timeout_task = new_timeout_task;
-                    new_timeout_task->add_ref(); // make sure later enqueue is valid, released below after enqueue
-                }
+                // The second timer must complete the call, including any waiting relay.
+                it->second.timeout_ts_ms = 0;
+                it->second.timeout_task = new_timeout_task;
+                new_timeout_task->add_ref(); // keep alive until enqueue below
             }
 
             // response is received
@@ -371,22 +317,20 @@ namespace dsn {
         }
         else
         {
-            if (new_timeout_task)
-            {
-                delete new_timeout_task;
-            }
+            delete new_timeout_task;
         }
 
         call->release_ref(); // added inside the first check of resend
     }
     
-    void rpc_client_matcher::on_call(message_ex* request, rpc_response_task* call)
+    void rpc_client_matcher::on_call(network* net, message_ex* request, rpc_response_task* call)
     {
         task* timeout_task;
         message_header& hdr = *request->header;
         int bucket_index = hdr.id % MATCHER_BUCKET_NR;
         auto sp = task_spec::get(request->local_rpc_code);
         int timeout_ms = hdr.client.timeout_ms;
+        const auto deadline_ms = dsn_now_ms() + timeout_ms;
         uint64_t timeout_ts_ms = 0;
         
         // reset timeout when resend is enabled
@@ -394,23 +338,23 @@ namespace dsn {
             timeout_ms > sp->rpc_request_resend_timeout_milliseconds
             )
         {
-            timeout_ts_ms = dsn_now_ms() + timeout_ms; // non-zero for resend
+            timeout_ts_ms = deadline_ms; // non-zero for resend
             timeout_ms = sp->rpc_request_resend_timeout_milliseconds;            
         }
 
         dbg_dassert(call != nullptr, "rpc response task cannot be empty");
         timeout_task = (new rpc_timeout_task(this, hdr.id, call->node()));
+        call->add_ref(); // released in on_rpc_timeout or on_recv_reply
 
         {
             utils::auto_lock< ::dsn::utils::ex_lock_nr_spin> l(_requests_lock[bucket_index]);
-            auto pr = _requests[bucket_index].emplace(hdr.id, match_entry { call, timeout_task, timeout_ts_ms });
+            auto pr = _requests[bucket_index].emplace(hdr.id, match_entry{
+                call, timeout_task, timeout_ts_ms, deadline_ms, net, request->to_address, hdr.trace_id, {}});
             dassert (pr.second, "the message is already on the fly!!!");
         }
 
         timeout_task->set_delay(timeout_ms);
         timeout_task->enqueue();
-
-        call->add_ref(); // released in on_rpc_timeout or on_recv_reply
     }
 
     //----------------------------------------------------------------------------------------------
@@ -826,6 +770,15 @@ namespace dsn {
 
     void rpc_engine::on_recv_request(network* net, message_ex* msg, int delay_ms)
     {
+        if (msg->http_preflight)
+        {
+            ref_ptr<message_ex> request(msg);
+            if (request->io_session != nullptr)
+            {
+                request->io_session->send_message(request->create_response());
+            }
+            return;
+        }
         if (!_is_serving.load(std::memory_order_acquire))
         {
             dwarn(
@@ -1077,7 +1030,7 @@ namespace dsn {
         }
     }
 
-    void rpc_engine::call_ip(rpc_address addr, message_ex* request, rpc_response_task* call, bool reset_request_id, bool set_forwarded)
+    void rpc_engine::call_ip(rpc_address addr, message_ex* request, rpc_response_task* call, bool reset_request_id)
     {
         dbg_dassert(addr.type() == HOST_TYPE_IPV4, "only IPV4 is now supported");
         dbg_dassert(addr.port() > MAX_CLIENT_PORT, "only server address can be called");
@@ -1117,11 +1070,6 @@ namespace dsn {
             hdr.id = message_ex::new_id();
         }
 
-        if (set_forwarded && request->header->context.u.is_forwarded == false)
-        {
-            request->header->context.u.is_forwarded = true;
-        }
-
         // join point and possible fault injection
         if (!sp->on_rpc_call.execute(task::get_current_task(), request, call, true))
         {
@@ -1150,7 +1098,7 @@ namespace dsn {
             
         if (call != nullptr)
         {
-            _rpc_matcher.on_call(request, call);
+            _rpc_matcher.on_call(net, request, call);
         }
 
         net->send_message(request);
@@ -1186,70 +1134,22 @@ namespace dsn {
 
         bool no_fail = sp->on_rpc_reply.execute(task::get_current_task(), response, true);
         
-        // connetion oriented network, we have bound session
+        // Reply on the accepted session, not an address supplied on the wire.
         if (s != nullptr)
         {
-            // not forwarded, we can use the original rpc session
-            if (!response->header->context.u.is_forwarded)
+            if (no_fail)
             {
-                if (no_fail)
-                {
-                    s->send_message(response);
-                }
-                else
-                {
-                    s->net().inject_drop_message(response, true);
-                }
+                s->send_message(response);
             }
-
-            // request is forwarded, we cannot use the original rpc session,
-            // so use client session to send response.
             else
             {
-                // a forwarded request is answered by replying directly to the original
-                // client recorded in to_address, which must therefore be a reachable
-                // server address with a named port (legitimate forwarding only sets
-                // is_forwarded when from_address.port() > MAX_CLIENT_PORT, see forward()).
-                // a message from an untrusted peer may set is_forwarded while carrying a
-                // client-only address; we cannot route the reply in that case, so drop it
-                // gracefully instead of aborting the whole process.
-                if (response->to_address.port() <= MAX_CLIENT_PORT)
-                {
-                    derror("drop forwarded reply %s: target %s has no named port, trace_id = %016" PRIx64,
-                        response->header->rpc_name,
-                        response->to_address.to_string(),
-                        response->header->trace_id
-                        );
-                    response->add_ref();
-                    response->release_ref();
-                    return;
-                }
-
-                // use the header format recorded in the message
-                network* net = _client_nets[response->hdr_format][sp->rpc_call_channel];
-                dassert(nullptr != net, "client network not present for rpc channel '%s' with format '%s' used by rpc %s",
-                    RPC_CHANNEL_TCP.to_string(),
-                    response->hdr_format.to_string(),
-                    response->header->rpc_name
-                    );
-
-                if (no_fail)
-                {
-                    net->send_message(response);
-                }
-                else
-                {
-                    net->inject_drop_message(response, true);
-                }
-            }            
+                s->net().inject_drop_message(response, true);
+            }
         }
 
-        // not connection oriented network, we always use the named network to send msgs
+        // Datagram providers set the reply destination from the received packet's peer.
         else
         {
-            // see the forwarded-reply note above: a connectionless reply is likewise
-            // routed to a named server address, so drop it gracefully if an untrusted
-            // peer supplied a client-only target instead of aborting the process.
             if (response->to_address.port() <= MAX_CLIENT_PORT)
             {
                 derror("drop reply %s: target %s has no named port, trace_id = %016" PRIx64,
@@ -1289,38 +1189,56 @@ namespace dsn {
         }
     }
 
-    void rpc_engine::forward(message_ex * request, rpc_address address)
+    error_code rpc_engine::forward(message_ex* request, rpc_address address)
     {
-        dassert(request->header->context.u.is_request, "only rpc request can be forwarded");
-        dassert(request->header->context.u.is_forward_supported,
-            "rpc msg %s (trace_id = %016" PRIx64 ") does not support being forwared",
-            task_spec::get(request->local_rpc_code)->name.c_str(),
-            request->header->trace_id
-            );
-        dassert(address != primary_address(), 
-            "cannot forward msg %s (trace_id = %016" PRIx64 ") to the local node",
-            task_spec::get(request->local_rpc_code)->name.c_str(),
-            request->header->trace_id
-            );
-
-        // msg is from pure client (no server port assigned)
-        // in this case, we have no way to directly post a message
-        // to it but reusing the current server connection
-        // we therefore cannot really do the forwarding but fake it
-        if (request->header->from_address.port() <= MAX_CLIENT_PORT)
+        const auto& context = request->header->context.u;
+        if (!context.is_request || !context.is_forward_supported ||
+            (address.type() != HOST_TYPE_IPV4) || (address.port() <= MAX_CLIENT_PORT) ||
+            (address == primary_address()) || (context.forward_hops >= max_forward_hops))
         {
-            auto resp = request->create_response();
-            ::dsn::marshall(resp, address);
-            ::dsn::task::get_current_rpc()->reply(resp, ::dsn::ERR_FORWARD_TO_OTHERS);
+            dwarn("cannot forward RPC request, trace_id = %016" PRIx64, request->header->trace_id);
+            return ERR_INVALID_PARAMETERS;
         }
 
-        // do real forwarding, not reset request_id, but set forwarded flag
-        // if forwarding failed for non-timeout reason (such as connection denied),
-        // we will consider this as msg lost from the client side's perspective as
-        else
+        // Each hop owns a new RPC and relays the result to its original caller.
+        ref_ptr<message_ex> response(request->create_response());
+        ref_ptr<message_ex> forwarded(request->copy_and_prepare_send(false));
+        auto& header = *forwarded->header;
+        header.id = message_ex::new_id();
+        ++header.context.u.forward_hops;
+        forwarded->hdr_format = NET_HDR_DSN;
+        if (!::dsn::rpc::call(address, forwarded.get(), nullptr,
+            [this, response, address](error_code error, dsn_message_t, dsn_message_t received)
+            {
+                if (received != nullptr)
+                {
+                    auto downstream = static_cast<message_ex*>(received);
+                    if (downstream->header->context.u.serialize_format !=
+                        response->header->context.u.serialize_format)
+                    {
+                        dwarn("discarding forwarded payload with a different serialization format");
+                        error = ERR_INVALID_DATA;
+                    }
+                    else
+                    {
+                        for (const auto& buffer : downstream->buffers)
+                        {
+                            response->write_append(buffer);
+                        }
+                        if (response->io_session != nullptr)
+                        {
+                            response->header->context.u.is_forwarded = true;
+                            response->header->from_address = downstream->header->context.u.is_forwarded
+                                ? downstream->header->from_address
+                                : address;
+                        }
+                    }
+                }
+                reply(response.get(), error);
+            }))
         {
-            auto copied_request = request->copy_and_prepare_send(false);
-            call_ip(address, copied_request, nullptr, false, true);
+            reply(response.get(), ERR_NETWORK_FAILURE);
         }
+        return ERR_OK;
     }
 }

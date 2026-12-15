@@ -292,7 +292,11 @@ namespace dsn {
         return command_manager::instance().run_command(cmd, output);
     }
 
-    dsn_handle_t command_manager::register_command(const safe_vector<const char*>& commands, const char* help_one_line, const char* help_long, command_handler handler)
+    dsn_handle_t command_manager::register_command(const safe_vector<const char*>& commands,
+                                                   const char* help_one_line,
+                                                   const char* help_long,
+                                                   command_handler handler,
+                                                   bool allow_remote)
     {
         std::shared_ptr<command> c;
         try
@@ -312,6 +316,7 @@ namespace dsn {
             c->help_long = help_long;
             c->help_short = help_one_line;
             c->handler = std::move(handler);
+            c->allow_remote = allow_remote;
         }
         catch (const std::exception& ex)
         {
@@ -439,7 +444,10 @@ namespace dsn {
         return run_command(args[0], args2, output);
     }
 
-    bool command_manager::run_command(const safe_string& cmd, const safe_vector<safe_string>& args, /*out*/ safe_string& output)
+    bool command_manager::run_command(const safe_string& cmd,
+                                      const safe_vector<safe_string>& args,
+                                      /*out*/ safe_string& output,
+                                      bool remote)
     {
         std::shared_ptr<command> h;
         dsn::rpc_address address;
@@ -458,87 +466,66 @@ namespace dsn {
             output = safe_string("unknown command '") + cmd + "'";
             return false;
         }
-        else
+        if (remote && !h->allow_remote)
         {
-            if (address.is_invalid() ||
-                address == dsn::task::get_current_rpc()->primary_address())
-            {
-                // Command handlers run here with fully caller-controlled args. Via the remote CLI
-                // (RPC_CLI_CLI_CALL, unauthenticated and enabled by default because [core] cli_remote
-                // defaults to true) both the args and the surrounding memory pressure are
-                // attacker-influenced, and RPC handlers execute with no enclosing exception handler
-                // (on_remote_cli / task_worker::loop do not catch). A handler that throws -- e.g.
-                // std::bad_alloc while building an arbitrarily large result string (the "info"/"dump"
-                // handlers serialize the whole server state), or any exception raised by an
-                // app-registered handler -- would otherwise escape and abort the whole process, a
-                // remote denial of service. on_remote_cli already decodes defensively via
-                // try_unmarshall; contain the handler invocation the same way and report the failure
-                // through the normal command-output channel. Honest handlers never throw, so this is
-                // transparent on the success path.
-                try
-                {
-                    output = h->handler(args);
-                }
-                catch (const std::exception& ex)
-                {
-                    derror("command '%s' handler threw an exception: %s", cmd.c_str(), ex.what());
-                    output = safe_string("command failed: ") + ex.what();
-                    return false;
-                }
-                catch (...)
-                {
-                    derror("command '%s' handler threw an unknown exception", cmd.c_str());
-                    output = "command failed: unknown exception";
-                    return false;
-                }
-                return true;
-            }
-            else
-            {
-                dsn_message_t msg = dsn_msg_create_request(RPC_CLI_CLI_CALL);
-                ::dsn::command rcmd;
-                rcmd.cmd = cmd.c_str();
-                for (auto& e : args)
-                {
-                    rcmd.arguments.emplace_back(e.c_str());
-                }
-
-                ::dsn::marshall(msg, rcmd);
-                auto resp = dsn_rpc_call_wait(address.c_addr(), msg);
-                if (resp != nullptr)
-                {
-                    ::dsn::safe_handle<dsn_msg_release_ref> response_guard(resp, true);
-                    std::string o2;
-                    if (::dsn::try_unmarshall(resp, o2) != ERR_OK)
-                    {
-                        dwarn("cli run for %s failed: invalid response", cmd.c_str());
-                        return false;
-                    }
-                    try
-                    {
-                        output.assign(o2.data(), o2.size());
-                    }
-                    catch (const std::exception& ex)
-                    {
-                        derror("cli run for %s failed to copy the response: %s",
-                               cmd.c_str(),
-                               ex.what());
-                        return false;
-                    }
-                    catch (...)
-                    {
-                        derror("cli run for %s failed to copy the response", cmd.c_str());
-                        return false;
-                    }
-                    return true;
-                }
-                else
-                {
-                    dwarn("cli run for %s is too long, timeout", cmd.c_str());
-                    return false;
-                }
-            }
+            dwarn("rejected remote invocation of local-only command '%s'", cmd.c_str());
+            output = "command is available only on the local CLI";
+            return false;
         }
+        if (address.is_invalid() || (address == ::dsn::task::get_current_rpc()->primary_address()))
+        {
+            // Contain exceptions from application commands at the CLI dispatch boundary.
+            try
+            {
+                output = h->handler(args);
+            }
+            catch (const std::exception& ex)
+            {
+                derror("command '%s' handler threw an exception: %s", cmd.c_str(), ex.what());
+                output = safe_string("command failed: ") + ex.what();
+                return false;
+            }
+            catch (...)
+            {
+                derror("command '%s' handler threw an unknown exception", cmd.c_str());
+                output = "command failed: unknown exception";
+                return false;
+            }
+            return true;
+        }
+
+        dsn_message_t msg = dsn_msg_create_request(RPC_CLI_CLI_CALL);
+        ::dsn::command rcmd;
+        rcmd.cmd = cmd.c_str();
+        for (const auto& arg : args)
+        {
+            rcmd.arguments.emplace_back(arg.c_str());
+        }
+
+        ::dsn::marshall(msg, rcmd);
+        auto resp = dsn_rpc_call_wait(address.c_addr(), msg);
+        if (resp == nullptr)
+        {
+            dwarn("cli run for %s is too long, timeout", cmd.c_str());
+            return false;
+        }
+        ::dsn::safe_handle<dsn_msg_release_ref> response_guard(resp, true);
+        std::string response_text;
+        if (::dsn::try_unmarshall(resp, response_text) != ERR_OK)
+        {
+            dwarn("cli run for %s failed: invalid response", cmd.c_str());
+            return false;
+        }
+        try
+        {
+            output.assign(response_text.data(), response_text.size());
+        }
+        catch (const std::exception& ex)
+        {
+            derror("cli run for %s failed to copy the response: %s", cmd.c_str(), ex.what());
+            return false;
+        }
+        return true;
     }
 
     void command_manager::run_console()
@@ -585,15 +572,7 @@ namespace dsn {
         ::dsn::command cmd;
         safe_string result;
 
-        // The request body is untrusted network input. unmarshall() throws (std::out_of_range /
-        // std::bad_alloc / thrift TProtocolException) on an empty, truncated, or otherwise
-        // malformed body, and RPC request handlers are executed with no surrounding exception
-        // handler (task_worker::loop does not catch), so a raw unmarshall() here would let a
-        // single malformed dsn.cli message escape as an uncaught exception and terminate the whole
-        // process -- a remote, unauthenticated denial of service, reachable by default because
-        // [core] cli_remote defaults to true. Decode defensively and reply with an error instead
-        // of crashing (the typed serverlet handlers already do this via try_unmarshall; this raw
-        // system handler must do the same).
+        // Decode untrusted requests like the typed serverlet handlers do.
         if (::dsn::try_unmarshall(req, cmd) != ERR_OK)
         {
             derror("received a malformed remote cli request, ignore it");
@@ -607,7 +586,7 @@ namespace dsn {
                 args.emplace_back(e.c_str());
             }
 
-            run_command(cmd.cmd.c_str(), args, result);
+            run_command(cmd.cmd.c_str(), args, result, true);
         }
 
         auto resp = dsn_msg_create_response(req);
@@ -724,7 +703,8 @@ namespace dsn {
             }
 
             return "repeat command completed";
-        }
+        },
+        false
         );
     }
 }

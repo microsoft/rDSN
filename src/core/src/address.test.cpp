@@ -298,6 +298,29 @@ TEST(core, rpc_group_address)
     ASSERT_EQ(invalid_addr, g.leader());
 }
 
+TEST(core, forwarded_leader_must_be_a_member)
+{
+    rpc_group_address group("forward-policy");
+    const rpc_address current("127.0.0.1", 20101);
+    const rpc_address member("127.0.0.1", 20102);
+    const rpc_address other("127.0.0.1", 20103);
+    ASSERT_TRUE(group.add(current));
+    ASSERT_TRUE(group.add(member));
+    group.set_leader(current);
+
+    EXPECT_FALSE(group.accept_forwarded_leader(other));
+    EXPECT_EQ(current, group.leader());
+    EXPECT_EQ(2, group.count());
+
+    group.set_update_leader_automatically(false);
+    EXPECT_TRUE(group.accept_forwarded_leader(member));
+    EXPECT_EQ(current, group.leader());
+
+    group.set_update_leader_automatically(true);
+    EXPECT_TRUE(group.accept_forwarded_leader(member));
+    EXPECT_EQ(member, group.leader());
+}
+
 TEST(core, dsn_group)
 {
     dsn_group_t g = dsn_group_build("test_group");

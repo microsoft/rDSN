@@ -695,14 +695,14 @@ bool run(
         ::dsn::command_manager::instance().start_local_cli();
     }
 
-    if (dsn_all.config->get_value<bool>("core", "cli_remote", true,
-        "whether to enable remote command line interface (using dsn.cli)"))
+    if (dsn_all.config->get_value<bool>("core", "cli_remote", false,
+        "whether to enable unauthenticated remote CLI on a trusted network"))
     {
         ::dsn::command_manager::instance().start_remote_cli();
     }
 
     // register local cli commands
-    ::dsn::register_command("config-dump",
+    ::dsn::command_manager::instance().register_command({"config-dump"},
         "config-dump - dump configuration",
         "config-dump [to-this-config-file]",
         [](const ::dsn::safe_vector< ::dsn::safe_string>& args)
@@ -713,14 +713,26 @@ bool run(
         if (args.size() > 0)
         {
             off.open(args[0].c_str());
+            if (!off)
+            {
+                return ::dsn::safe_string("failed to open configuration dump file");
+            }
             os = &off;
 
             oss << "config dump to file " << args[0] << std::endl;
         }
 
         dsn_all.config->dump(*os);
+        if (off.is_open())
+        {
+            off.close();
+            if (!off)
+            {
+                return ::dsn::safe_string("failed to write configuration dump file");
+            }
+        }
         return oss.str();
-    });
+    }, false);
     
     // invoke customized init after apps are created
     dsn::tools::sys_init_after_app_created.execute();

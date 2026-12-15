@@ -41,6 +41,9 @@
 # include <vector>
 # include <iomanip>
 # include <cstring>
+# include <cstdio>
+# include <algorithm>
+# include <cctype>
 # include <utility>
 # include <limits>
 # include <new>
@@ -54,11 +57,11 @@
 
 namespace dsn{
 
-template <typename T, size_t N>
-char(&ArraySizeHelper(T(&array)[N]))[N];
-
 http_message_parser::http_message_parser()
 {
+    utils::split_args(dsn_config_get_value_string(
+        "network", "http_rpc_allowed_origins", "",
+        "comma-separated exact browser origins allowed to call HTTP RPC"), _allowed_origins, ',');
     memset(&_parser_setting, 0, sizeof(_parser_setting));
     _parser.data = this;
     _parser_setting.on_message_begin = [](http_parser* parser)->int
@@ -72,7 +75,16 @@ http_message_parser::http_message_parser()
             return 1;
         }
 
-        owner->_response_parse_state = parsing_nothing;
+        owner->_url.clear();
+        owner->_header_field.clear();
+        owner->_header_value.clear();
+        owner->_origin.clear();
+        owner->_preflight_method.clear();
+        owner->_content_type.clear();
+        owner->_reading_value = false;
+        owner->_headers_complete = false;
+        owner->_has_origin = false;
+        owner->_has_rpc_name = false;
 
         message_header* header = owner->_current_message->header;
         header->hdr_length = sizeof(message_header);
@@ -81,293 +93,82 @@ http_message_parser::http_message_parser()
     };
     _parser_setting.on_url = [](http_parser* parser, const char *at, size_t length)->int
     {
-        // see https://github.com/imzhenyu/rDSN/issues/420
-        // url = "/" + payload_format + "/" + thread_hash + "/" + rpc_code;
-        // e.g., /DSF_THRIFT_JSON/0/RPC_CLI_CLI_CALL
-
-        std::string url(at, length);
-        std::vector<std::string> args;
-        utils::split_args(url.c_str(), args, '/');
-
-        dinfo("http call %s", url.c_str());
-
-        if (args.size() != 3)
-        {
-            dinfo("skip url parse for %s, could be done in headers if not cross-domain", url.c_str());
-            return 0;
-        }
-
-        auto owner = static_cast<http_message_parser*>(parser->data);
-        auto& hdr = owner->_current_message->header;
-        
-        // serialize-type
-        dsn_msg_serialize_format fmt = enum_from_string(args[0].c_str(), DSF_INVALID);
-        if (fmt == DSF_INVALID)
-        {
-            derror("invalid serialize_format in url %s", url.c_str());
-            return 1;
-        }
-        hdr->context.u.serialize_format = fmt;
-
-        // thread-hash
-        if (!::dsn::utils::lexical_cast_integer<int>(args[1], hdr->client.thread_hash))
-        {
-            derror("invalid thread hash in url %s", url.c_str());
-            return 1;
-        }
-
-        // rpc-code
-        if (args[2].length() >= DSN_MAX_TASK_CODE_NAME_LENGTH)
-        {
-            derror("too long rpc code in url %s", url.c_str());
-            return 1;
-        }
-        int name_len = snprintf(hdr->rpc_name, sizeof(hdr->rpc_name), "%s", args[2].c_str());
-        if (name_len < 0 || static_cast<size_t>(name_len) >= sizeof(hdr->rpc_name))
-        {
-            derror("too long rpc code in url %s", url.c_str());
-            return 1;
-        }
-        
+        static_cast<http_message_parser*>(parser->data)->_url.append(at, length);
         return 0;
     };
     _parser_setting.on_header_field = [](http_parser* parser, const char *at, size_t length)->int
     {
-#define StrLiteralLen(str) (sizeof(ArraySizeHelper(str)) - 1)
-#define MATCH(pat) (length >= StrLiteralLen(pat) && strncmp(at, pat, StrLiteralLen(pat)) == 0)
         auto owner = static_cast<http_message_parser*>(parser->data);
-        if (MATCH("id"))
+        if (owner->_headers_complete)
         {
-            owner->_response_parse_state = parsing_id;
+            return 0;
         }
-        else if (MATCH("trace_id"))
+        if (owner->_reading_value)
         {
-            owner->_response_parse_state = parsing_trace_id;
+            if (!owner->parse_header())
+            {
+                return 1;
+            }
+            owner->_header_field.clear();
+            owner->_header_value.clear();
+            owner->_reading_value = false;
         }
-        else if (MATCH("rpc_name"))
-        {
-            owner->_response_parse_state = parsing_rpc_name;
-        }
-        else if (MATCH("app_id"))
-        {
-            owner->_response_parse_state = parsing_app_id;
-        }
-        else if (MATCH("partition_index"))
-        {
-            owner->_response_parse_state = parsing_partition_index;
-        }
-        else if (MATCH("serialize_format"))
-        {
-            owner->_response_parse_state = parsing_serialize_format;
-        }
-        else if (MATCH("from_address"))
-        {
-            owner->_response_parse_state = parsing_from_address;
-        }
-        else if (MATCH("client_timeout"))
-        {
-            owner->_response_parse_state = parsing_client_timeout;
-        }
-        else if (MATCH("client_thread_hash"))
-        {
-            owner->_response_parse_state = parsing_client_thread_hash;
-        }
-        else if (MATCH("client_partition_hash"))
-        {
-            owner->_response_parse_state = parsing_client_partition_hash;
-        }
-        else if (MATCH("server_error"))
-        {
-            owner->_response_parse_state = parsing_server_error;
-        }
+        owner->_header_field.append(at, length);
         return 0;
-#undef StrLiteralLen
-#undef MATCH
     };
     _parser_setting.on_header_value = [](http_parser* parser, const char *at, size_t length)->int
     {
         auto owner = static_cast<http_message_parser*>(parser->data);
-        message_header* header = owner->_current_message->header;
-        std::string value(at, length);
-        switch(owner->_response_parse_state)
+        if (owner->_headers_complete)
         {
-        case parsing_id:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->id))
-            {
-                derror("invalid header.id '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
+            return 0;
         }
-        case parsing_trace_id:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->trace_id))
-            {
-                derror("invalid header.trace_id '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_rpc_name:
-        {
-            if (length >= DSN_MAX_TASK_CODE_NAME_LENGTH)
-            {
-                derror("too long header.rpc_name '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            int name_len = snprintf(header->rpc_name, sizeof(header->rpc_name), "%.*s", static_cast<int>(length), at);
-            if (name_len < 0 || static_cast<size_t>(name_len) >= sizeof(header->rpc_name))
-            {
-                derror("too long header.rpc_name '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_app_id:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->gpid.u.app_id))
-            {
-                derror("invalid header.app_id '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_partition_index:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->gpid.u.partition_index))
-            {
-                derror("invalid header.partition_index '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_serialize_format:
-        {
-            dsn_msg_serialize_format fmt = enum_from_string(value.c_str(), DSF_INVALID);
-            if (fmt == DSF_INVALID)
-            {
-                derror("invalid header.serialize_format '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            header->context.u.serialize_format = fmt;
-            break;
-        }
-        case parsing_from_address:
-        {
-            int pos = -1;
-            int dot_count = 0;
-            for (int i = 0; i < length; ++i)
-            {
-                if (at[i] == ':')
-                {
-                    pos = i;
-                    break;
-                }
-                else if (at[i] == '.')
-                {
-                    dot_count++;
-                }
-            }
-            if (pos == -1 || pos == (length - 1) || dot_count != 3)
-            {
-                derror("invalid header.from_address '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            uint16_t port = 0;
-            std::string port_str(at + pos + 1, length - pos - 1);
-            if (!::dsn::utils::lexical_cast_integer(port_str, port))
-            {
-                derror("invalid header.from_address '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            std::string host(at, pos);
-            // from_address must be a numeric dotted-quad IPv4. Parse it with the numeric-only
-            // helper and never call assign_ipv4(const char*, ...) on this untrusted value:
-            // that path funnels into gethostbyname(), so a remote peer could supply a
-            // non-numeric host and wedge the server with a slow/blocking DNS lookup on the
-            // network IO thread (a denial of service).
-            uint32_t from_ip = 0;
-            if (!rpc_address::try_parse_ipv4(host.c_str(), from_ip))
-            {
-                derror("invalid header.from_address '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            header->from_address.assign_ipv4(from_ip, port);
-            break;
-        }
-        case parsing_client_timeout:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->client.timeout_ms))
-            {
-                derror("invalid header.client_timeout '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_client_thread_hash:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->client.thread_hash))
-            {
-                derror("invalid header.client_thread_hash '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_client_partition_hash:
-        {
-            if (!::dsn::utils::lexical_cast_integer(value, header->client.partition_hash))
-            {
-                derror("invalid header.client_partition_hash '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_server_error:
-        {
-            if (length >= DSN_MAX_ERROR_CODE_NAME_LENGTH)
-            {
-                derror("too long header.server_error '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            int name_len = snprintf(header->server.error_name, sizeof(header->server.error_name), "%.*s", static_cast<int>(length), at);
-            if (name_len < 0 || static_cast<size_t>(name_len) >= sizeof(header->server.error_name))
-            {
-                derror("too long header.server_error '%.*s'", static_cast<int>(length), at);
-                return 1;
-            }
-            break;
-        }
-        case parsing_nothing:
-            ;
-            //no default
-        }
-        owner->_response_parse_state = parsing_nothing;
+        owner->_reading_value = true;
+        owner->_header_value.append(at, length);
         return 0;
     };
     _parser_setting.on_headers_complete = [](http_parser* parser)->int
     {
         auto owner = static_cast<http_message_parser*>(parser->data);
+        if (!owner->parse_header())
+        {
+            return -1;
+        }
+        owner->_header_field.clear();
+        owner->_header_value.clear();
+        owner->_reading_value = false;
+        owner->_headers_complete = true;
         message_header* header = owner->_current_message->header;
         // Set the 4-byte magic without a misaligned load: reading *(uint32_t*)"GET " etc.
         // dereferences a 1-byte-aligned string literal as a uint32_t, which is undefined
         // behavior (UBSan flags it; a SIGBUS hazard on strict-alignment ISAs such as arm64).
         // memcpy is byte-for-byte identical and alignment-safe.
-        if (parser->type == HTTP_REQUEST && parser->method == HTTP_GET)
+        if (parser->type == HTTP_REQUEST)
         {
-            memcpy(&header->hdr_type, "GET ", sizeof(uint32_t));
+            if (!owner->allow_request(parser->method))
+            {
+                dwarn("rejected HTTP RPC method or origin");
+                return -1;
+            }
+            if (parser->method == HTTP_OPTIONS)
+            {
+                std::memcpy(&header->hdr_type, "OPTI", sizeof(uint32_t));
+                owner->_current_message->http_preflight = true;
+            }
+            else
+            {
+                if (!owner->parse_url() || (header->rpc_name[0] == '\0') ||
+                    (header->context.u.serialize_format < DSF_THRIFT_BINARY) ||
+                    (header->context.u.serialize_format > DSF_JSON))
+                {
+                    derror("HTTP RPC request does not have valid routing metadata");
+                    return -1;
+                }
+                std::memcpy(&header->hdr_type, "POST", sizeof(uint32_t));
+            }
             header->context.u.is_request = 1;
+            owner->_current_message->http_origin = owner->_origin;
         }
-        else if (parser->type == HTTP_REQUEST && parser->method == HTTP_POST)
-        {
-            memcpy(&header->hdr_type, "POST", sizeof(uint32_t));
-            header->context.u.is_request = 1;
-        }
-        else if (parser->type == HTTP_REQUEST && parser->method == HTTP_OPTIONS)
-        {
-            memcpy(&header->hdr_type, "OPTI", sizeof(uint32_t));
-            header->context.u.is_request = 1;
-        }        
         else if (parser->type == HTTP_RESPONSE)
         {
             memcpy(&header->hdr_type, "HTTP", sizeof(uint32_t));
@@ -376,7 +177,7 @@ http_message_parser::http_message_parser()
         else
         {
             derror("invalid http type %d and method %d", parser->type, parser->method);
-            return 1;
+            return -1;
         }
         return 0;
     };
@@ -387,6 +188,10 @@ http_message_parser::http_message_parser()
         {
             derror("http body received without an active message");
             return 1;
+        }
+        if (owner->_current_message->http_preflight)
+        {
+            return 0;
         }
         dassert(owner->_current_buffer.buffer() != nullptr, "the read buffer is not owning");
 
@@ -461,8 +266,148 @@ http_message_parser::http_message_parser()
     http_parser_init(&_parser, HTTP_BOTH);
 }
 
+bool http_message_parser::parse_url()
+{
+    std::vector<std::string> parts;
+    utils::split_args(_url.c_str(), parts, '/');
+    if (parts.size() != 3)
+    {
+        return _has_rpc_name;
+    }
+
+    auto& header = *_current_message->header;
+    const auto format = enum_from_string(parts[0].c_str(), DSF_INVALID);
+    if ((format == DSF_INVALID) ||
+        !::dsn::utils::lexical_cast_integer<int>(parts[1], header.client.thread_hash) ||
+        (parts[2].size() >= sizeof(header.rpc_name)))
+    {
+        return false;
+    }
+    header.context.u.serialize_format = format;
+    std::memcpy(header.rpc_name, parts[2].c_str(), parts[2].size() + 1);
+    return true;
+}
+
+bool http_message_parser::parse_header()
+{
+    auto& field = _header_field;
+    const auto& value = _header_value;
+    std::transform(field.begin(), field.end(), field.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    auto& header = *_current_message->header;
+    if (field == "origin")
+    {
+        if (_has_origin)
+        {
+            return false;
+        }
+        _has_origin = true;
+        _origin = value;
+    }
+    else if (field == "access-control-request-method")
+    {
+        _preflight_method = value;
+    }
+    else if (field == "content-type")
+    {
+        _content_type = value.substr(0, value.find(';'));
+        std::transform(_content_type.begin(), _content_type.end(), _content_type.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    }
+    else if (field == "rpc_name")
+    {
+        if (value.empty() || (value.size() >= sizeof(header.rpc_name)))
+        {
+            return false;
+        }
+        _has_rpc_name = true;
+        std::memcpy(header.rpc_name, value.c_str(), value.size() + 1);
+    }
+    else if (field == "server_error")
+    {
+        if (value.size() >= sizeof(header.server.error_name))
+        {
+            return false;
+        }
+        std::memcpy(header.server.error_name, value.c_str(), value.size() + 1);
+    }
+    else if (field == "serialize_format")
+    {
+        const auto format = enum_from_string(value.c_str(), DSF_INVALID);
+        if (format == DSF_INVALID)
+        {
+            return false;
+        }
+        header.context.u.serialize_format = format;
+    }
+    else if (field == "from_address")
+    {
+        const auto colon = value.find(':');
+        uint32_t host;
+        uint16_t port;
+        if ((colon == std::string::npos) ||
+            !rpc_address::try_parse_ipv4(value.substr(0, colon).c_str(), host) ||
+            !::dsn::utils::lexical_cast_integer(value.substr(colon + 1), port))
+        {
+            return false;
+        }
+        header.from_address.assign_ipv4(host, port);
+    }
+    else if (field == "id")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.id);
+    }
+    else if (field == "trace_id")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.trace_id);
+    }
+    else if (field == "app_id")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.gpid.u.app_id);
+    }
+    else if (field == "partition_index")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.gpid.u.partition_index);
+    }
+    else if (field == "client_timeout")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.client.timeout_ms);
+    }
+    else if (field == "client_thread_hash")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.client.thread_hash);
+    }
+    else if (field == "client_partition_hash")
+    {
+        return ::dsn::utils::lexical_cast_integer(value, header.client.partition_hash);
+    }
+    return true;
+}
+
+bool http_message_parser::allow_request(unsigned int method)
+{
+    if (_has_origin)
+    {
+        const bool allowed = ((_origin.compare(0, 7, "http://") == 0) ||
+                              (_origin.compare(0, 8, "https://") == 0)) &&
+            (std::find(_allowed_origins.begin(), _allowed_origins.end(), _origin) != _allowed_origins.end());
+        return allowed && ((method == HTTP_POST) ||
+                           ((method == HTTP_OPTIONS) && (_preflight_method == "POST")));
+    }
+
+    // Forms and other simple browser requests cannot set these native RPC headers.
+    return (method == HTTP_POST) && (_has_rpc_name || (_content_type == "application/json") ||
+                                   (_content_type == "application/vnd.apache.thrift.json"));
+}
+
 void http_message_parser::reset()
 {
+    // Datagram transports reuse this parser for the next peer.
+    _current_message.reset();
+    while (!_received_messages.empty())
+    {
+        _received_messages.pop();
+    }
     http_parser_init(&_parser, HTTP_BOTH);
 }
 
@@ -478,7 +423,7 @@ message_ex* http_message_parser::get_message_on_receive(message_reader* reader, 
         _current_buffer = blob();
         reader->_buffer = reader->_buffer.range(nparsed);
         reader->_buffer_occupied -= nparsed;
-        if (nparsed != occupied)
+        if ((nparsed != occupied) || (HTTP_PARSER_ERRNO(&_parser) != HPE_OK))
         {
             derror("http message parse failed");
             read_next = -1;
@@ -540,19 +485,32 @@ void http_message_parser::prepare_on_send(message_ex *msg)
     else
     {
         std::stringstream ss;
-        ss << "HTTP/1.1 200 OK\r\n";
-        ss << "Access-Control-Allow-Headers: Content-Type, Access-Control-Allow-Headers, Access-Control-Allow-Origin\r\n";
-        ss << "Access-Control-Expose-Headers: server_error\r\n";
-        ss << "Content-Type: text/plain\r\n";
-        ss << "Access-Control-Allow-Origin: *\r\n";
-        ss << "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n";
-        ss << "id: " << header->id << "\r\n";
-        ss << "trace_id: " << header->trace_id << "\r\n";
-        ss << "rpc_name: " << header->rpc_name << "\r\n";
-        ss << "serialize_format: " << enum_to_string((dsn_msg_serialize_format)header->context.u.serialize_format) << "\r\n";
-        ss << "from_address: " << header->from_address.to_string() << "\r\n";
-        ss << "server_error: " << header->server.error_name << "\r\n";
-        ss << "Content-Length: " << msg->body_size() << "\r\n";
+        ss << (msg->http_preflight ? "HTTP/1.1 204 No Content\r\n" : "HTTP/1.1 200 OK\r\n");
+        ss << "Vary: Origin\r\n";
+        if (!msg->http_origin.empty())
+        {
+            ss << "Access-Control-Allow-Origin: " << msg->http_origin << "\r\n";
+            if (msg->http_preflight)
+            {
+                ss << "Access-Control-Allow-Headers: Content-Type\r\n";
+                ss << "Access-Control-Allow-Methods: POST\r\n";
+            }
+            else
+            {
+                ss << "Access-Control-Expose-Headers: server_error\r\n";
+            }
+        }
+        if (!msg->http_preflight)
+        {
+            ss << "Content-Type: text/plain\r\n";
+            ss << "id: " << header->id << "\r\n";
+            ss << "trace_id: " << header->trace_id << "\r\n";
+            ss << "rpc_name: " << header->rpc_name << "\r\n";
+            ss << "serialize_format: " << enum_to_string((dsn_msg_serialize_format)header->context.u.serialize_format) << "\r\n";
+            ss << "from_address: " << header->from_address.to_string() << "\r\n";
+            ss << "server_error: " << header->server.error_name << "\r\n";
+            ss << "Content-Length: " << msg->body_size() << "\r\n";
+        }
         ss << "\r\n";
         header_str = ss.str();
     }

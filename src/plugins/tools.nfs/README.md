@@ -11,7 +11,20 @@ dsn.tools.nfs
 
 [core]
 start_nfs = true
+
+[nfs]
+export_root = /path/to/export
 ```
+
+Set `export_root` on every node that serves files. If omitted, the node can
+still initiate copies but will not serve files. Use an existing, dedicated
+directory owned by trusted operators; do not export a filesystem root or a
+directory that untrusted users can modify. NFS RPC does not authenticate peers,
+so restrict the RPC port to the trusted network.
+
+Send a source directory relative to the export, or a canonical absolute path
+inside it. File names must be relative to that source directory. Directory
+listings omit symbolic links and junctions rather than following them.
 
 The following service API is provided for programming in C.
 

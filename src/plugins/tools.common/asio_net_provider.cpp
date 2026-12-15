@@ -312,6 +312,8 @@ namespace dsn {
                     }
 
                     msg->to_address = _address;
+                    msg->header->from_address.assign_ipv4(send_endpoint->address().to_v4().to_uint(),
+                                                          send_endpoint->port());
                     if (msg->header->context.u.is_request)
                     {
                         on_recv_request(msg, 0);

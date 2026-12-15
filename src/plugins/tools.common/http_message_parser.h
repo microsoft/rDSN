@@ -64,26 +64,26 @@ namespace dsn
         virtual int get_buffers_on_send(message_ex* msg, /*out*/ send_buf* buffers) override;
 
     private:
+        bool parse_url();
+        bool parse_header();
+        bool allow_request(unsigned int method);
+
         http_parser_settings _parser_setting;
         http_parser _parser;
         dsn::blob _current_buffer;
         std::unique_ptr<message_ex> _current_message;
         std::queue<std::unique_ptr<message_ex> > _received_messages;
 
-        enum
-        {
-            parsing_nothing,
-            parsing_id,
-            parsing_trace_id,
-            parsing_rpc_name,
-            parsing_app_id,
-            parsing_partition_index,
-            parsing_serialize_format,
-            parsing_from_address,
-            parsing_client_timeout,
-            parsing_client_thread_hash,
-            parsing_client_partition_hash,
-            parsing_server_error,
-        } _response_parse_state;
+        std::vector<std::string> _allowed_origins;
+        std::string _url;
+        std::string _header_field;
+        std::string _header_value;
+        std::string _origin;
+        std::string _preflight_method;
+        std::string _content_type;
+        bool _reading_value = false;
+        bool _headers_complete = false;
+        bool _has_origin = false;
+        bool _has_rpc_name = false;
 };
 }

@@ -33,6 +33,8 @@
  *     xxxx-xx-xx, author, fix bug about xxx
  */
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <thread>
 #include "gtest/gtest.h"
@@ -164,6 +166,65 @@ TEST(tools_common, udp_completion_keeps_packet_alive)
     }
 
     EXPECT_TRUE(packet_lifetime.expired());
+}
+
+namespace
+{
+
+class forwarding_session final : public ::dsn::rpc_session
+{
+public:
+    using rpc_session::rpc_session;
+    void connect() override { FAIL(); }
+    void do_read(int) override { FAIL(); }
+    void close_on_fault_injection() override { FAIL(); }
+    void send(uint64_t signature) override
+    {
+        const auto err = _sending_msgs.front()->error().get();
+        on_send_completed(signature);
+        reply.set_value(err);
+    }
+    std::promise<dsn_error_t> reply;
+};
+
+}
+
+TEST(tools_common, late_forwarded_reply_does_not_hold_a_disconnected_session)
+{
+    ::dsn::tools::asio_network_provider network(::dsn::task::get_current_rpc(), nullptr);
+    ::dsn::message_parser_ptr parser(network.new_message_parser(::dsn::NET_HDR_DSN));
+    ::dsn::rpc_session_ptr session = new forwarding_session(
+        network, ::dsn::rpc_address("127.0.0.1", 20101), parser, false);
+    ::dsn::ref_ptr< ::dsn::message_ex> request(::dsn::message_ex::create_request(RPC_TEST_HASH));
+    request->io_session = session;
+    ::dsn::ref_ptr< ::dsn::message_ex> response(request->create_response());
+    response->header->context.u.is_forwarded = true;
+
+    ASSERT_TRUE(session->on_disconnected(false));
+    session->send_message(response.get());
+    EXPECT_FALSE(session->has_pending_out_msgs());
+    EXPECT_EQ(1, response->get_count());
+}
+
+TEST(tools_common, forwarded_call_relays_timeout_after_resend)
+{
+    ::dsn::tools::asio_network_provider network(::dsn::task::get_current_rpc(), nullptr);
+    ::dsn::message_parser_ptr parser(network.new_message_parser(::dsn::NET_HDR_DSN));
+    ::dsn::ref_ptr<forwarding_session> session = new forwarding_session(
+        network, ::dsn::rpc_address("127.0.0.1", 20101), parser, false);
+    auto reply = session->reply.get_future();
+    ::dsn::ref_ptr< ::dsn::message_ex> message(
+        ::dsn::message_ex::create_request(RPC_TEST_STRING_COMMAND, 250));
+    ::dsn::marshall(message.get(), std::string("expect_no_reply"));
+    ::dsn::ref_ptr< ::dsn::message_ex> request(message->copy(true, true));
+    request->io_session = session.get();
+    request->header->from_address = session->remote_address();
+    request->to_address = dsn_primary_address();
+
+    const ::dsn::rpc_address downstream("127.0.0.1", TEST_PORT_BEGIN);
+    ASSERT_EQ(ERR_OK, dsn_rpc_forward(request.get(), downstream.c_addr()));
+    ASSERT_EQ(std::future_status::ready, reply.wait_for(std::chrono::seconds(3)));
+    EXPECT_EQ(ERR_TIMEOUT, reply.get());
 }
 //
 //TEST(tools_common, asio_udp_provider)

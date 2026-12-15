@@ -33,16 +33,274 @@
  *     xxxx-xx-xx, author, fix bug about xxx
  */
 # include "nfs_server_impl.h"
-# include <cstdlib>
-# include <cstring>
+# include <algorithm>
+# include <cctype>
 # include <utility>
-# include <cerrno>
 # include <cinttypes>
+# include <limits>
 # include <vector>
 # include <sys/stat.h>
+# if defined(_WIN32)
+# include <windows.h>
+# else
+# include <cerrno>
+# include <dirent.h>
+# include <memory>
+# endif
 
 namespace dsn {
     namespace service {
+
+        namespace {
+            using ::dsn::utils::filesystem::path_combine;
+
+            std::string slash_path(std::string path)
+            {
+# if defined(_WIN32)
+                std::replace(path.begin(), path.end(), '\\', '/');
+# endif
+                return path;
+            }
+
+            bool canonical_path(const std::string& path, std::string& result)
+            {
+# if defined(_WIN32)
+                auto handle = ::CreateFileA(path.c_str(), 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                if (handle == INVALID_HANDLE_VALUE)
+                {
+                    return false;
+                }
+                char resolved[MAX_PATH + 4];
+                const auto size = ::GetFinalPathNameByHandleA(handle, resolved, sizeof(resolved), 0);
+                ::CloseHandle(handle);
+                if ((size <= 4) || (size >= sizeof(resolved)))
+                {
+                    return false;
+                }
+                result.assign(resolved + 4, size - 4);
+# else
+                if (!::dsn::utils::filesystem::get_absolute_path(path, result))
+                {
+                    return false;
+                }
+# endif
+                result = slash_path(std::move(result));
+                return true;
+            }
+
+            bool path_is_within(const std::string& root, const std::string& path)
+            {
+                if (path.size() < root.size() ||
+                    (path.size() != root.size() && root.back() != '/' && path[root.size()] != '/'))
+                {
+                    return false;
+                }
+                return path.compare(0, root.size(), root) == 0;
+            }
+
+            bool is_absolute(const std::string& path)
+            {
+# if defined(_WIN32)
+                return (path.size() >= 3) && std::isalpha(static_cast<unsigned char>(path[0])) &&
+                       (path[1] == ':') && (path[2] == '/');
+# else
+                return !path.empty() && (path.front() == '/');
+# endif
+            }
+
+            bool valid_path(const std::string& path, bool absolute)
+            {
+                if (path.empty() || (path.find('\0') != std::string::npos) ||
+                    (path.find('\\') != std::string::npos) || nfs_path_has_parent_ref(path) ||
+                    (!absolute && (path.front() == '/')))
+                {
+                    return false;
+                }
+# if defined(_WIN32)
+                if (path.find(':', absolute ? 2 : 0) != std::string::npos)
+                {
+                    return false;
+                }
+                for (size_t begin = absolute ? 3 : 0; begin < path.size();)
+                {
+                    const auto end = path.find('/', begin);
+                    const auto part = path.substr(begin, end == std::string::npos ? end : end - begin);
+                    if (!part.empty() && part != "." && ((part.back() == '.') || (part.back() == ' ')))
+                    {
+                        return false;
+                    }
+                    if (end == std::string::npos)
+                    {
+                        break;
+                    }
+                    begin = end + 1;
+                }
+# endif
+                return true;
+            }
+
+            error_code resolve_source(const std::string& root,
+                                      const std::string& source,
+                                      std::string& folder)
+            {
+                if (root.empty())
+                {
+                    return ERR_SERVICE_NOT_FOUND;
+                }
+                auto path = slash_path(source);
+                const bool absolute = is_absolute(path);
+                if (!valid_path(path, absolute) || (absolute && !path_is_within(root, path)))
+                {
+                    return ERR_INVALID_PARAMETERS;
+                }
+                if (!canonical_path(absolute ? path : path_combine(root, path), folder))
+                {
+                    return ERR_OBJECT_NOT_FOUND;
+                }
+                if (!path_is_within(root, folder))
+                {
+                    return ERR_INVALID_PARAMETERS;
+                }
+                return ::dsn::utils::filesystem::directory_exists(folder) ? ERR_OK : ERR_OBJECT_NOT_FOUND;
+            }
+
+            bool regular_file_size(const std::string& path, uint64_t& size)
+            {
+# if defined(_WIN32)
+                struct _stat64 info;
+                if ((::_stat64(path.c_str(), &info) != 0) || ((info.st_mode & _S_IFMT) != _S_IFREG))
+# else
+                struct stat info;
+                if ((::stat(path.c_str(), &info) != 0) || !S_ISREG(info.st_mode))
+# endif
+                {
+                    return false;
+                }
+                size = static_cast<uint64_t>(info.st_size);
+                return true;
+            }
+
+            error_code resolve_file(const std::string& folder,
+                                    const std::string& name,
+                                    std::string& path,
+                                    uint64_t& size)
+            {
+                const auto relative = slash_path(name);
+                if (is_absolute(relative) || !valid_path(relative, false))
+                {
+                    return ERR_INVALID_PARAMETERS;
+                }
+                if (!canonical_path(path_combine(folder, relative), path))
+                {
+                    return ERR_OBJECT_NOT_FOUND;
+                }
+                if (!path_is_within(folder, path))
+                {
+                    return ERR_INVALID_PARAMETERS;
+                }
+                return regular_file_size(path, size) ? ERR_OK : ERR_OBJECT_NOT_FOUND;
+            }
+
+            bool list_directory_entries(const std::string& dir, std::vector<std::string>& entries)
+            {
+# if defined(_WIN32)
+                return ::dsn::utils::filesystem::get_subpaths(dir, entries, false);
+# else
+                // The logical nftw walk in get_subpaths can visit a directory via a link
+                // first, suppressing the real directory even after we filter out the link.
+                std::unique_ptr<DIR, int (*)(DIR*)> stream(::opendir(dir.c_str()), ::closedir);
+                if (!stream)
+                {
+                    return false;
+                }
+                const auto prefix = dir.back() == '/' ? dir : dir + '/';
+                while (true)
+                {
+                    errno = 0;
+                    const auto* child = ::readdir(stream.get());
+                    if (child == nullptr)
+                    {
+                        return errno == 0;
+                    }
+                    const std::string name(child->d_name);
+                    if ((name == ".") || (name == ".."))
+                    {
+                        continue;
+                    }
+                    auto path = prefix + name;
+                    struct stat info;
+                    if (::lstat(path.c_str(), &info) != 0)
+                    {
+                        return false;
+                    }
+                    if (!S_ISLNK(info.st_mode))
+                    {
+                        entries.push_back(std::move(path));
+                    }
+                }
+# endif
+            }
+
+            error_code list_files(const std::string& folder, get_file_size_response& response)
+            {
+                const auto prefix_size = folder.size() + (folder.back() != '/');
+                std::vector<std::string> directories{folder};
+                while (!directories.empty())
+                {
+                    auto dir = std::move(directories.back());
+                    directories.pop_back();
+                    std::vector<std::string> entries;
+                    if (!list_directory_entries(dir, entries))
+                    {
+                        return ERR_FILE_OPERATION_FAILED;
+                    }
+                    for (auto& entry : entries)
+                    {
+                        entry = slash_path(std::move(entry));
+                        std::string canonical;
+                        // Do not recurse through links or junctions while enumerating an export.
+                        if (!canonical_path(entry, canonical) || (canonical != entry))
+                        {
+                            continue;
+                        }
+                        if (::dsn::utils::filesystem::directory_exists(entry))
+                        {
+                            directories.push_back(std::move(entry));
+                        }
+                        else
+                        {
+                            uint64_t size;
+                            if (regular_file_size(entry, size))
+                            {
+                                response.file_list.push_back(entry.substr(prefix_size));
+                                response.size_list.push_back(size);
+                            }
+                        }
+                    }
+                }
+                return ERR_OK;
+            }
+        }
+
+        nfs_service_impl::nfs_service_impl(nfs_opts& opts)
+            : ::dsn::serverlet<nfs_service_impl>("nfs"), _opts(opts)
+        {
+            const std::string configured_root = dsn_config_get_value_string(
+                "nfs", "export_root", "", "directory exported for remote NFS reads; empty disables exports");
+            if (!configured_root.empty() &&
+                (!canonical_path(configured_root, _export_root) ||
+                 !is_absolute(_export_root) ||
+                 !::dsn::utils::filesystem::directory_exists(_export_root)))
+            {
+                derror("nfs: invalid export_root '%s'; exports are disabled", configured_root.c_str());
+                _export_root.clear();
+            }
+            _file_close_timer = ::dsn::tasking::enqueue_timer(
+                LPC_NFS_FILE_CLOSE_TIMER, this, [this] { close_file(); },
+                std::chrono::milliseconds(opts.file_close_timer_interval_ms_on_server));
+        }
 
         void nfs_service_impl::on_copy(const ::dsn::service::copy_request& request, ::dsn::rpc_replier< ::dsn::service::copy_response>& reply)
         {
@@ -54,12 +312,38 @@ namespace dsn {
             // block buffer. A zero length is legal and must be preserved: an empty source file
             // produces a single zero-byte copy request, which has to succeed so the destination
             // empty file still gets created (otherwise one empty file fails the whole transfer).
-            if (request.size < 0 || static_cast<uint32_t>(request.size) > _opts.nfs_copy_block_bytes)
+            if ((request.size < 0) || (static_cast<uint32_t>(request.size) > _opts.nfs_copy_block_bytes) ||
+                (request.offset < 0) ||
+                (request.offset > (std::numeric_limits<int64_t>::max)() - request.size))
             {
                 derror("nfs: invalid copy request size %d (allowed range is [0, %u]) for file %s",
                     request.size, _opts.nfs_copy_block_bytes, request.file_name.c_str());
                 ::dsn::service::copy_response resp;
                 resp.error = ERR_INVALID_PARAMETERS;
+                reply(resp);
+                return;
+            }
+
+            std::string folder;
+            std::string file_path;
+            uint64_t file_size = 0;
+            auto path_error = resolve_source(_export_root, request.source_dir, folder);
+            if (path_error == ERR_OK)
+            {
+                path_error = resolve_file(folder, request.file_name, file_path, file_size);
+            }
+            if (path_error != ERR_OK)
+            {
+                dwarn("nfs: copy rejected by export policy: %s", path_error.to_string());
+                copy_response resp;
+                resp.error = path_error;
+                reply(resp);
+                return;
+            }
+            if ((request.size > 0) && (static_cast<uint64_t>(request.offset + request.size) > file_size))
+            {
+                copy_response resp;
+                resp.error = ERR_FILE_OPERATION_FAILED;
                 reply(resp);
                 return;
             }
@@ -80,19 +364,7 @@ namespace dsn {
                 return;
             }
 
-            std::string file_path = dsn::utils::filesystem::path_combine(request.source_dir, request.file_name);
             dsn_handle_t hfile;
-
-            // Reject a peer-supplied name that escapes the source directory before opening it.
-            if (nfs_path_has_parent_ref(file_path))
-            {
-                derror("nfs: rejecting copy request with parent-directory reference: source_dir=%s, file_name=%s",
-                    request.source_dir.c_str(), request.file_name.c_str());
-                ::dsn::service::copy_response resp;
-                resp.error = ERR_INVALID_PARAMETERS;
-                reply(resp);
-                return;
-            }
 
             {
                 zauto_lock l(_handles_map_lock);
@@ -100,7 +372,11 @@ namespace dsn {
 
                 if (it == _handles_map.end()) // not found
                 {
-                    hfile = dsn_file_open(file_path.c_str(), O_RDONLY | O_BINARY, 0);
+                    int flags = O_RDONLY | O_BINARY;
+# if defined(O_NOFOLLOW)
+                    flags |= O_NOFOLLOW;
+# endif
+                    hfile = dsn_file_open(file_path.c_str(), flags, 0);
                     if (hfile)
                     {
                     
@@ -208,114 +484,33 @@ namespace dsn {
         // RPC_NFS_NEW_NFS_GET_FILE_SIZE 
         void nfs_service_impl::on_get_file_size(const ::dsn::service::get_file_size_request& request, ::dsn::rpc_replier< ::dsn::service::get_file_size_response>& reply)
         {
-            //dinfo(">>> on call RPC_NFS_GET_FILE_SIZE end, exec RPC_NFS_GET_FILE_SIZE");
-
             get_file_size_response resp;
-            error_code err = ERR_OK;
-            std::vector<std::string> file_list;
-            std::string folder = request.source_dir;
-
-            // The source directory (and, below, each requested file name) comes from an
-            // untrusted peer; reject any path that walks out of the source directory before
-            // touching the filesystem (see nfs_path_has_parent_ref).
-            if (nfs_path_has_parent_ref(folder))
+            std::string folder;
+            auto err = resolve_source(_export_root, request.source_dir, folder);
+            if ((err == ERR_OK) && request.file_list.empty())
             {
-                derror("nfs: rejecting get_file_size request with parent-directory reference in source_dir=%s",
-                    request.source_dir.c_str());
-                resp.error = ERR_INVALID_PARAMETERS;
-                reply(resp);
-                return;
+                err = list_files(folder, resp);
             }
-
-            if (request.file_list.size() == 0) // return all file size in the destination file folder
+            else if (err == ERR_OK)
             {
-                if (!dsn::utils::filesystem::directory_exists(folder))
+                for (const auto& name : request.file_list)
                 {
-                    err = ERR_OBJECT_NOT_FOUND;
-                }
-                else
-                {
-                    if (!dsn::utils::filesystem::get_subfiles(folder, file_list, true))
+                    std::string path;
+                    uint64_t size;
+                    err = resolve_file(folder, name, path, size);
+                    if (err != ERR_OK)
                     {
-                        err = ERR_FILE_OPERATION_FAILED;
-                    }
-                    else
-                    {
-                        for (auto& fpath : file_list)
-                        {
-                            // TODO: using uint64 instead as file ma
-                            // Done
-                            int64_t sz;
-                            if (!dsn::utils::filesystem::file_size(fpath, sz))
-                            {
-                                derror("get file size of %s failed", fpath.c_str());
-                                err = ERR_FILE_OPERATION_FAILED;
-                                break;
-                            }
-
-                            // fpath is built from the normalized source folder, while the
-                            // strip length below uses the raw (untrusted) request.source_dir.
-                            // A non-normalized source_dir (e.g. redundant or trailing '/')
-                            // from the peer can be longer than the normalized fpath, which
-                            // would make substr() throw std::out_of_range and abort the
-                            // server. Reject such a request instead of crashing.
-                            if (request.source_dir.length() > fpath.length())
-                            {
-                                derror("invalid source_dir(%s) does not prefix file(%s)",
-                                       request.source_dir.c_str(), fpath.c_str());
-                                err = ERR_INVALID_PARAMETERS;
-                                break;
-                            }
-
-                            resp.size_list.push_back((uint64_t)sz);
-                            resp.file_list.push_back(fpath.substr(request.source_dir.length(), fpath.length() - 1));
-                        }
-                        file_list.clear();
-                    }
-                }
-            }
-            else // return file size in the request file folder
-            {
-                for (size_t i = 0; i < request.file_list.size(); i++)
-                {
-                    std::string file_path = dsn::utils::filesystem::path_combine(folder, request.file_list[i]);
-
-                    // Reject a peer-supplied name that escapes the source directory.
-                    if (nfs_path_has_parent_ref(file_path))
-                    {
-                        derror("nfs: rejecting get_file_size request with parent-directory reference: source_dir=%s, file=%s",
-                            request.source_dir.c_str(), request.file_list[i].c_str());
-                        err = ERR_INVALID_PARAMETERS;
                         break;
                     }
-
-                    struct stat st;
-                    if (0 != ::stat(file_path.c_str(), &st))
-                    {
-                        derror("file open %s failed, err = %s", file_path.c_str(), strerror(errno));
-                        err = ERR_OBJECT_NOT_FOUND;
-                        break;
-                    }
-
-                    // TODO: using int64 instead as file may exceed the size of 32bit
-                    // Done
-                    uint64_t size = st.st_size;
-
-                    // path_combine normalizes file_path, which may be shorter than the
-                    // raw (untrusted) request.source_dir; using source_dir.length() as the
-                    // substr position would throw std::out_of_range and abort the server on
-                    // a non-normalized source_dir from the peer. Reject it instead.
-                    if (request.source_dir.length() > file_path.length())
-                    {
-                        derror("invalid source_dir(%s) does not prefix file(%s)",
-                               request.source_dir.c_str(), file_path.c_str());
-                        err = ERR_INVALID_PARAMETERS;
-                        break;
-                    }
-
                     resp.size_list.push_back(size);
-                    resp.file_list.push_back(file_path.substr(request.source_dir.length()));
+                    resp.file_list.push_back(slash_path(name));
                 }
+            }
+            if (err != ERR_OK)
+            {
+                dwarn("nfs: file listing failed: %s", err.to_string());
+                resp.file_list.clear();
+                resp.size_list.clear();
             }
 
             resp.error = err.get();

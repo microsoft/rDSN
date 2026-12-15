@@ -216,6 +216,37 @@ TEST(core, group_address_talk_to_others)
     destroy_group(addr);
 }
 
+TEST(core, direct_rpc_can_be_forwarded_hop_by_hop)
+{
+    const ::dsn::rpc_address first("localhost", TEST_PORT_BEGIN);
+    const auto result = ::dsn::rpc::call_wait<std::string>(
+        first, RPC_TEST_STRING_COMMAND, std::string("expect_talk_to_others"),
+        std::chrono::seconds(5));
+    ASSERT_EQ(ERR_OK, std::get<0>(result));
+    EXPECT_EQ(TEST_PORT_END, dsn_address_from_string(std::get<1>(result)).port());
+}
+
+TEST(core, forwarding_accepts_a_checksummed_first_hop)
+{
+    auto* engine = ::dsn::task::get_current_rpc();
+    ::dsn::ref_ptr< ::dsn::message_ex> request(
+        ::dsn::message_ex::create_request(RPC_TEST_STRING_COMMAND, 5000));
+    ::dsn::marshall(request.get(), std::string("expect_talk_to_others"));
+    request->server_address = ::dsn::rpc_address("localhost", TEST_PORT_BEGIN);
+    request->header->from_address = engine->primary_address();
+    // Only the original caller requires a header checksum.
+    request->header->hdr_crc32 = dsn_crc32_compute(request->header, sizeof(*request->header), 0);
+    ::dsn::ref_ptr< ::dsn::rpc_response_task> response(
+        new ::dsn::rpc_response_task(request.get(), nullptr, nullptr, nullptr));
+    engine->call_ip(request->server_address, request.get(), response.get());
+
+    ASSERT_TRUE(response->wait(6000));
+    ASSERT_EQ(ERR_OK, response->error());
+    std::string result;
+    ASSERT_EQ(ERR_OK, ::dsn::try_unmarshall(response->get_response(), result));
+    EXPECT_EQ(TEST_PORT_END, dsn_address_from_string(result).port());
+}
+
 TEST(core, group_address_change_leader)
 {
     ::dsn::rpc_address addr = build_group();

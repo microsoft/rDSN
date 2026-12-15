@@ -202,3 +202,24 @@ TEST(core, command_manager)
     std::tie(err, result) = cli.call_sync(rcmd, std::chrono::seconds(10), 0, 0, addr);
     ASSERT_TRUE(err == ERR_TIMEOUT || err == ERR_NETWORK_FAILURE);
 }
+
+TEST(core, config_dump_is_local_only)
+{
+    safe_string local_output;
+    ASSERT_TRUE(run_command("config-dump", local_output));
+    EXPECT_NE(safe_string::npos, local_output.find("[core]"));
+
+    cli_client cli(rpc_address("localhost", 20101));
+    command request;
+    request.cmd = "config-dump";
+    error_code err;
+    std::string output;
+    std::tie(err, output) = cli.call_sync(request, std::chrono::seconds(2));
+    ASSERT_EQ(ERR_OK, err);
+    EXPECT_EQ("command is available only on the local CLI", output);
+
+    request.cmd = "repeat";
+    std::tie(err, output) = cli.call_sync(request, std::chrono::seconds(2));
+    ASSERT_EQ(ERR_OK, err);
+    EXPECT_EQ("command is available only on the local CLI", output);
+}

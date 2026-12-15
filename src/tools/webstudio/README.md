@@ -75,6 +75,20 @@ downloads still use `/local/packages/`.
 The WebStudio HTTP shell and command proxy are not available. The current
 rDSN CLI pages use the configured nodes directly.
 
+### Access to rDSN nodes
+
+On each node, allow the exact WebStudio origin to use browser-based RPC. For
+example, if you open WebStudio at `http://localhost:8088`, configure the node:
+
+```ini
+[network]
+http_rpc_allowed_origins = http://localhost:8088
+```
+
+The CLI and profiling pages also require `[core] cli_remote = true` on the
+node. This enables the unauthenticated native CLI as well, so enable it only on
+a trusted network. The browser origin setting is not native RPC authentication.
+
 ### Tests
 
 Run `python -m unittest discover -s tests` from the WebStudio source directory

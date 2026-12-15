@@ -66,7 +66,22 @@ For more configurations, using the cli command:
 cli_local = true 
 ```
 
-Then you will be able to have a command line interface for each process and use the ```config-dump``` command to dump the current configurationa as well as comments into a file for further investigation.
+Use `config-dump` on the local CLI to inspect the current configuration or
+write it to a file. `config-dump` and `repeat` are local-only commands.
+The remote CLI is disabled unless `[core] cli_remote = true` is set explicitly.
+It does not authenticate native RPC peers, so enable it only on a trusted network.
+
+HTTP RPC accepts `POST` calls. To use a browser console, set
+`[network] http_rpc_allowed_origins` to a comma-separated list of exact trusted
+origins (scheme, host, and port). The default allows no browser origins.
+Approved CORS preflights do not invoke any RPC handler. Non-browser HTTP clients
+without an `Origin` header must use the native RPC headers or a JSON RPC content
+type.
+
+Forwarded TCP calls now return through each hop's original session rather than
+opening a new connection to the caller. Upgrade forwarding peers together;
+old peers that attempt a direct callback on a different connection will time
+out. Remote leader hints can select only addresses already in the group.
 
 ```
 >h

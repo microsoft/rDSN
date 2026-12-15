@@ -790,6 +790,35 @@ TEST(thrift_helper, cpp_json_generated_type_serialization)
     test_thrift_generated_type_serialization(format_json);
 }
 
+TEST(thrift_helper, json_rejects_a_list_larger_than_its_remaining_input)
+{
+    namespace protocol = ::apache::thrift::protocol;
+    ::dsn::binary_writer writer;
+    ::dsn::binary_writer_transport transport(writer);
+    boost::shared_ptr< ::dsn::binary_writer_transport> borrowed(&transport, [](::dsn::binary_writer_transport*) {});
+    protocol::TJSONProtocol json(borrowed);
+    json.writeStructBegin("fixture");
+    json.writeFieldBegin("values", protocol::T_LIST, 0);
+    json.writeListBegin(protocol::T_STRING, 16);
+    json.writeListEnd();
+    json.writeFieldEnd();
+    json.writeFieldStop();
+    json.writeStructEnd();
+
+    ::dsn::binary_reader reader(writer.get_buffer());
+    std::vector<std::string> output;
+    try
+    {
+        ::dsn::unmarshall_thrift_json(reader, output);
+        FAIL() << "the container count exceeded the available input";
+    }
+    catch (protocol::TProtocolException& error)
+    {
+        EXPECT_EQ(protocol::TProtocolException::SIZE_LIMIT, error.getType());
+    }
+    EXPECT_TRUE(output.empty());
+}
+
 TEST(thrift_helper, cpp_json_javascript_compatibility)
 {
     const uint64_t uint64_max = (std::numeric_limits<uint64_t>::max)();

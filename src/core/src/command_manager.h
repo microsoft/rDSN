@@ -49,7 +49,11 @@ namespace dsn {
     public:
         command_manager();
 
-        dsn_handle_t register_command(const safe_vector<const char*>& commands, const char* help_one_line, const char* help_long, command_handler handler);
+        dsn_handle_t register_command(const safe_vector<const char*>& commands,
+                                      const char* help_one_line,
+                                      const char* help_long,
+                                      command_handler handler,
+                                      bool allow_remote = true);
         void deregister_command(dsn_handle_t handle);
         bool run_command(const safe_string& cmdline, /*out*/ safe_string& output);
         void run_console();
@@ -59,7 +63,10 @@ namespace dsn {
         void set_cli_target_address(dsn_handle_t handle, dsn::rpc_address address);
 
     private:
-        bool run_command(const safe_string& cmd, const safe_vector<safe_string>& args, /*out*/ safe_string& output);
+        bool run_command(const safe_string& cmd,
+                         const safe_vector<safe_string>& args,
+                         /*out*/ safe_string& output,
+                         bool remote = false);
 
     private:
         struct command
@@ -69,6 +76,7 @@ namespace dsn {
             std::string     help_short;
             std::string     help_long;
             command_handler handler;
+            bool            allow_remote;
         };
 
         ::dsn::utils::rw_lock_nr        _lock;
