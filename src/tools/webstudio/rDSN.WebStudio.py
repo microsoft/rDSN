@@ -1,20 +1,20 @@
+import argparse
 import sys
-import os
-import inspect
-sys.path.append(os.path.dirname(os.path.abspath(inspect.getfile(inspect.currentframe()))) + '/app_package')
 
-from WebStudioApp import *
+
+def main():
+    if sys.version_info < (3, 12):
+        raise SystemExit('WebStudio requires Python 3.12 or later.')
+    parser = argparse.ArgumentParser(description='Start rDSN WebStudio.')
+    parser.add_argument('port', type=int, nargs='?', default=8088, help='HTTP port (default: 8088)')
+    args = parser.parse_args()
+
+    from app_package.WebStudioApp import start_http_server
+
+    print(f'rDSN WebStudio running at port {args.port}', flush=True)
+    start_http_server(args.port)
+
 
 if __name__ == '__main__':
-    
-    port = "8088"    
-    if len(sys.argv) >= 2:
-        port = sys.argv[1];
-    else:
-        print "using default listen port " + port + ", run 'python rDSN.WebStudio.py %port%' to use another port instead"
-
-    print "rDSN WebStudio running at port " + port
-    start_http_server(port)
-
-    
+    main()
 

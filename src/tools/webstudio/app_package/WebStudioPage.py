@@ -1,36 +1,40 @@
 import errno
 import logging
+import os
 
-from WebStudioLib import *
-from WebStudioUtil import *
-from WebStudioBase import *
-from WebStudioApi import *
-from WebStudioFiles import ReadWorkspaceFile, SafeJoin, WorkspaceDirectory, WriteWorkspaceFile
-from WebStudioStatic import PublicFilePath
+from flask import redirect, request
+from flask.views import MethodView
 
-class PageMainHandler(BaseHandler):
+from . import WebStudioUtil
+from .WebStudioApi import ScenarioHandler, sqlOp
+from .WebStudioBase import render_view, require_operator_access, text_response
+from .WebStudioFiles import ReadWorkspaceFile, SafeJoin, WorkspaceDirectory, WriteWorkspaceFile
+from .WebStudioStatic import PublicFilePath
+
+
+class PageMainHandler(MethodView):
     def get(self):
-        self.render_template('main.html')
+        return render_view('main.html')
 
-class PageTableHandler(BaseHandler):
+class PageTableHandler(MethodView):
     def get(self):
-        self.render_template_Vue('table.html')
+        return render_view('table.html', vue=True)
 
-class PageTaskAnalyzerHandler(BaseHandler):
+class PageTaskAnalyzerHandler(MethodView):
     def get(self):
-        self.render_template_Vue('task_analyzer.html')
+        return render_view('task_analyzer.html', vue=True)
 
-class PageQueueHandler(BaseHandler):
+class PageQueueHandler(MethodView):
     def get(self):
-        self.render_template_Vue('queue.html')
+        return render_view('queue.html', vue=True)
 
-class PageCliHandler(BaseHandler):
+class PageCliHandler(MethodView):
     def get(self):
-        self.render_template('cli.html')
+        return render_view('cli.html')
 
-class PageBashHandler(BaseHandler):
+class PageBashHandler(MethodView):
     def get(self):
-        self.render_template('bash.html')
+        return render_view('bash.html')
 
 def _file_listing(directory, working_dir):
     names = os.listdir(directory)
@@ -44,76 +48,70 @@ def _file_listing(directory, working_dir):
     }
 
 
-class WorkspaceFileHandler(BaseHandler):
+def _file_io_error(error):
+    if error.errno in (errno.ENOENT, errno.ENOTDIR):
+        return text_response('The requested file or directory does not exist.', 404)
+    if error.errno in (errno.EACCES, errno.EPERM):
+        return text_response('The requested file or directory is not accessible.', 403)
+    if error.errno == errno.EEXIST:
+        return text_response('The file already exists. Refresh and try again.', 409)
+    logging.exception('WebStudio file operation failed')
+    return text_response('The file operation failed.', 500)
+
+
+class WorkspaceFileHandler(MethodView):
     def _require_file_access(self, write=False):
-        return self._require_operator_access(
+        return require_operator_access(
             'DSN_WEBSTUDIO_FILE_PASSWORD', 'WebStudio files',
             'WebStudio file editing and uploads are disabled.', same_origin=write)
 
     def _workspace_directory(self, working_dir):
-        return WorkspaceDirectory(working_dir, os.path.dirname(GetWebStudioDirPath()))
-
-    def _file_io_error(self, error):
-        if error.errno in (errno.ENOENT, errno.ENOTDIR):
-            self._text_error(404, 'The requested file or directory does not exist.')
-        elif error.errno in (errno.EACCES, errno.EPERM):
-            self._text_error(403, 'The requested file or directory is not accessible.')
-        elif error.errno == errno.EEXIST:
-            self._text_error(409, 'The file already exists. Refresh and try again.')
-        else:
-            logging.exception('WebStudio file operation failed')
-            self._text_error(500, 'The file operation failed.')
+        return WorkspaceDirectory(working_dir, os.path.dirname(WebStudioUtil.GetWebStudioDirPath()))
 
 
 class PageEditorHandler(WorkspaceFileHandler):
     def get(self):
-        if not self._require_file_access():
-            return
-        working_dir = self.request.get('working_dir')
-        file_name = self.request.get('file_name')
+        denied = self._require_file_access()
+        if denied is not None:
+            return denied
+        working_dir = request.args.get('working_dir', '')
+        file_name = request.args.get('file_name', '')
         try:
             directory = self._workspace_directory(working_dir)
             params = _file_listing(directory, working_dir)
             content = ReadWorkspaceFile(directory, file_name) if file_name else ''
         except UnicodeError:
-            self._text_error(400, 'The editor can only open UTF-8 text files.')
-            return
+            return text_response('The editor can only open UTF-8 text files.', 400)
         except ValueError as error:
-            self._text_error(400, str(error))
-            return
-        except (IOError, OSError) as error:
-            self._file_io_error(error)
-            return
+            return text_response(str(error), 400)
+        except OSError as error:
+            return _file_io_error(error)
 
         params['CONTENT'] = content
         params['FILE_NAME'] = file_name
-        self.render_template('editor.html', params)
+        return render_view('editor.html', params)
 
     def post(self):
-        if not self._require_file_access(write=True):
-            return
-        working_dir = self.request.get('working_dir')
-        file_name = self.request.get('file_name')
-        content = self.request.POST.get('content')
-        if not isinstance(content, (bytes, type(u''))):
-            self._text_error(400, 'Submit the contents of the file as text.')
-            return
+        denied = self._require_file_access(write=True)
+        if denied is not None:
+            return denied
+        working_dir = request.values.get('working_dir', '')
+        file_name = request.values.get('file_name', '')
+        content = request.form.get('content')
+        if content is None:
+            return text_response('Submit the contents of the file as text.', 400)
         try:
             directory = self._workspace_directory(working_dir)
-            if not isinstance(content, bytes):
-                content = content.encode('utf-8')
-            WriteWorkspaceFile(directory, file_name, content)
+            WriteWorkspaceFile(directory, file_name, content.encode('utf-8'))
         except ValueError as error:
-            self._text_error(400, str(error))
-            return
-        except (IOError, OSError) as error:
-            self._file_io_error(error)
-            return
-        self.response.write('Successfully saved!')
+            return text_response(str(error), 400)
+        except OSError as error:
+            return _file_io_error(error)
+        return text_response('Successfully saved!')
 
-class PageConfigureHandler(BaseHandler):
+class PageConfigureHandler(MethodView):
     def get(self):
-        self.render_template_Vue('configure.html')
+        return render_view('configure.html', vue=True)
 
 class PageFileViewHandler(WorkspaceFileHandler):
     def _render_listing(self, directory, working_dir, root_dir, result=None):
@@ -123,119 +121,110 @@ class PageFileViewHandler(WorkspaceFileHandler):
         params['UPLOAD_ENABLED'] = root_dir == 'app' and bool(
             os.environ.get('DSN_WEBSTUDIO_FILE_PASSWORD'))
         params['RESPONSE'] = result
-        self.render_template('fileview.html', params)
+        return render_view('fileview.html', params)
 
     def get(self):
-        working_dir = self.request.get('working_dir')
-        root_dir = self.request.get('root_dir') or 'app'
+        working_dir = request.args.get('working_dir', '')
+        root_dir = request.args.get('root_dir') or 'app'
         if root_dir not in ('app', 'local'):
-            self._text_error(400, 'Select an application or packages directory.')
-            return
+            return text_response('Select an application or packages directory.', 400)
 
         try:
-            self._render_listing(PublicFilePath(root_dir, working_dir), working_dir, root_dir)
+            return self._render_listing(PublicFilePath(root_dir, working_dir), working_dir, root_dir)
         except ValueError as error:
-            self._text_error(400, str(error))
-        except (IOError, OSError) as error:
-            self._file_io_error(error)
+            return text_response(str(error), 400)
+        except OSError as error:
+            return _file_io_error(error)
 
     def post(self):
-        if not self._require_file_access(write=True):
-            return
-        if self.request.get('root_dir') not in ('', 'app'):
-            self._text_error(400, 'Uploads are only available in the application workspace.')
-            return
-        working_dir = self.request.get('working_dir')
+        denied = self._require_file_access(write=True)
+        if denied is not None:
+            return denied
+        if request.values.get('root_dir', '') not in ('', 'app'):
+            return text_response('Uploads are only available in the application workspace.', 400)
+        working_dir = request.values.get('working_dir', '')
         try:
             directory = self._workspace_directory(working_dir)
-            upload = self.request.POST.get('fileToUpload')
-            if not getattr(upload, 'filename', None):
-                self._text_error(400, 'Choose a file to upload.')
-                return
-            WriteWorkspaceFile(directory, self.request.get('file_name'), upload.value,
+            upload = request.files.get('fileToUpload')
+            if not upload:
+                return text_response('Choose a file to upload.', 400)
+            WriteWorkspaceFile(directory, request.values.get('file_name', ''), upload.read(),
                                allow_create=True)
-            self._render_listing(directory, working_dir, 'app', 'success')
+            return self._render_listing(directory, working_dir, 'app', 'success')
         except ValueError as error:
-            self._text_error(400, str(error))
-        except (IOError, OSError) as error:
-            self._file_io_error(error)
+            return text_response(str(error), 400)
+        except OSError as error:
+            return _file_io_error(error)
 
-class PageAnalyzerHandler(BaseHandler):
+class PageAnalyzerHandler(MethodView):
     def get(self):
-        self.render_template_Vue('analyzer.html')
+        return render_view('analyzer.html', vue=True)
 
-class PageCounterViewHandler(BaseHandler):
+class PageCounterViewHandler(MethodView):
     def get(self):
-        self.render_template_Vue('counterview.html')
-        
-class PageStoreHandler(BaseHandler):
+        return render_view('counterview.html', vue=True)
+
+class PageStoreHandler(MethodView):
     def get(self):
-        self.render_template_Vue('store.html')
-    def post(self):        
-        raw_file = self.request.get('fileToUpload')
-        file_path = self.request.get('file_path')
-        
-        raw_icon = self.request.get('iconToUpload')
-        icon_path = self.request.get('icon_path');
-        
-        pack_name = self.request.get('file_name');        
-        author = self.request.get('author')
-        description = self.request.get('description')
-        schema_info = self.request.get('schema_info')
-        schema_type = self.request.get('schema_type')
-        rpc_type = self.request.get('rpc_type')
-        parameters = self.request.get('parameters')
-        if_stateful = self.request.get('if_stateful')
-        
-        # 
-        packages_dir = os.path.join(GetWebStudioDirPath(),'local','packages')
-        pack_dir = SafeJoin(packages_dir, pack_name)
-        if not os.path.exists(pack_dir):
-            os.makedirs(pack_dir)
+        return render_view('store.html', vue=True)
 
-        # save uploaded package 
-        savedFile = open(SafeJoin(packages_dir, file_path), 'wb')
-        savedFile.write(raw_file)
-        savedFile.close()
+    def post(self):
+        package = request.files.get('fileToUpload')
+        icon = request.files.get('iconToUpload')
+        values = request.values
+        pack_name = values.get('file_name', '')
+        file_path = values.get('file_path', '')
+        icon_path = values.get('icon_path', '') if icon else ''
+        if not package or not pack_name or not file_path or (icon and not icon_path):
+            return text_response('Choose a package and provide the destination names.', 400)
 
-        # save icon file 
-        iconFile = open(SafeJoin(pack_dir, icon_path), 'wb')
-        iconFile.write(raw_icon)
-        iconFile.close()
-        
-        # save to db
-        sqlOp(op='save',dataType='app_package',val_list=[
-            pack_name,            
-            author,
-            description,
-            schema_info,
-            schema_type,
-            rpc_type,
-            parameters,
-            if_stateful,
-            file_path,
-            icon_path
+        packages_dir = os.path.join(WebStudioUtil.GetLocalDataDirectory(), 'packages')
+        try:
+            pack_dir = SafeJoin(packages_dir, pack_name)
+            package_path = SafeJoin(packages_dir, file_path)
+            icon_file = SafeJoin(pack_dir, icon_path) if icon else None
+            os.makedirs(pack_dir, exist_ok=True)
+            package.save(package_path)
+            if icon_file is not None:
+                icon.save(icon_file)
+        except ValueError as error:
+            return text_response(str(error), 400)
+        except OSError as error:
+            return _file_io_error(error)
+
+        sqlOp(op='save', dataType='app_package', val_list=[
+            pack_name,
+            values.get('author', ''),
+            values.get('description', ''),
+            values.get('schema_info', ''),
+            values.get('schema_type', ''),
+            values.get('rpc_type', ''),
+            values.get('parameters', ''),
+            values.get('if_stateful', values.get('is_stateful', '')),
+            file_path, icon_path,
         ])
-
-        return webapp2.redirect('/store.html')
+        return redirect('/store.html')
 
 class PageMulticmdHandler(ScenarioHandler):
     def get(self):
         storage_enabled = self.scenario_store is not None
-        if storage_enabled and not self._require_scenario_access():
-            return
         if storage_enabled:
-            self.response.headers['X-Frame-Options'] = 'DENY'
-        self.render_template_Vue('multicmd.html', {'SCENARIO_STORAGE_ENABLED': storage_enabled})
+            denied = self._require_scenario_access()
+            if denied is not None:
+                return denied
+        response = render_view('multicmd.html', {'SCENARIO_STORAGE_ENABLED': storage_enabled}, vue=True)
+        if storage_enabled:
+            response.headers['X-Frame-Options'] = 'DENY'
+        return response
 
-class PageServiceMetaHandler(BaseHandler):
+class PageServiceMetaHandler(MethodView):
     def get(self):
-        self.render_template_Vue('service_meta.html')
+        return render_view('service_meta.html', vue=True)
 
-class PageMachineHandler(BaseHandler):
+class PageMachineHandler(MethodView):
     def get(self):
-        self.render_template_Vue('machine.html')
+        return render_view('machine.html', vue=True)
 
-class PageSettingHandler(BaseHandler):
+class PageSettingHandler(MethodView):
     def get(self):
-        self.render_template_Vue('setting.html')
+        return render_view('setting.html', vue=True)

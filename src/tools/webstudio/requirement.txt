@@ -1,6 +1,5 @@
-WebOb
-Paste
-webapp2
-jinja2
+Flask>=3.1,<4
+Jinja2>=3.1.6,<4
+waitress>=3.0.2,<4
 psutil
 pycryptodomex>=3.23.0

@@ -1,6 +1,12 @@
-from WebStudioLib import *
-from WebStudioUtil import *
-from WebStudioFiles import PathIsWithin, ResolvePath, ResolveRelativePath
+import mimetypes
+import os
+import stat
+
+from flask import Response, abort, send_file
+from flask.views import MethodView
+
+from . import WebStudioUtil
+from .WebStudioFiles import PathIsWithin, ResolvePath, ResolveRelativePath
 
 
 _INLINE_IMAGE_TYPES = ('image/gif', 'image/jpeg', 'image/png', 'image/webp',
@@ -8,13 +14,13 @@ _INLINE_IMAGE_TYPES = ('image/gif', 'image/jpeg', 'image/png', 'image/webp',
 
 
 def _is_private_data_path(path):
-    local_dir = GetLocalDataDirectory()
+    local_dir = WebStudioUtil.GetLocalDataDirectory()
     return os.path.isdir(local_dir) and PathIsWithin(ResolvePath(local_dir), path)
 
 
 def PublicFilePath(root_dir, relative_path):
     if root_dir == 'local':
-        package_dir = os.path.join(ResolvePath(GetLocalDataDirectory()), 'packages')
+        package_dir = os.path.join(ResolvePath(WebStudioUtil.GetLocalDataDirectory()), 'packages')
         if os.path.normcase(ResolvePath(package_dir)) != os.path.normcase(package_dir):
             raise ValueError('The public packages directory must not be redirected.')
         return ResolveRelativePath(package_dir, relative_path)
@@ -25,53 +31,45 @@ def PublicFilePath(root_dir, relative_path):
     return path
 
 
-class BundledAssetApp(webob.static.DirectoryApp):
-    @webob.dec.wsgify
-    def __call__(self, request):
-        relative_path = request.path_info.lstrip('/')
-        if relative_path.split('/', 1)[0] not in ('css', 'img', 'js'):
-            return webob.exc.HTTPNotFound()
-        try:
-            root = ResolvePath(os.path.normpath(self.path))
-            path = ResolveRelativePath(root, relative_path)
-            if _is_private_data_path(path):
-                return webob.exc.HTTPForbidden()
-            if not os.path.isfile(path):
-                return webob.exc.HTTPNotFound()
-            with open(path, 'rb') as asset:
-                if os.fstat(asset.fileno()).st_nlink != 1:
-                    return webob.exc.HTTPForbidden()
-        except ValueError:
-            return webob.exc.HTTPForbidden()
-        except (IOError, OSError):
-            return webob.exc.HTTPNotFound()
-        return self.make_fileapp(path)
+def bundled_asset(folder, path):
+    try:
+        root = ResolvePath(os.path.join(WebStudioUtil.GetWebStudioDirPath(), 'static'))
+        path = ResolveRelativePath(root, f'{folder}/{path}')
+        if _is_private_data_path(path):
+            abort(403)
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            abort(404)
+        if info.st_nlink != 1:
+            abort(403)
+        return send_file(path)
+    except ValueError:
+        abort(403)
+    except OSError:
+        abort(404)
 
 
-class StaticFileHandler(webapp2.RequestHandler):
+class StaticFileHandler(MethodView):
     root_dir = 'app'
 
     def get(self, path):
         try:
             abs_path = PublicFilePath(self.root_dir, path)
             if not os.path.isfile(abs_path):
-                self.response.set_status(404)
-                return
+                abort(404)
             with open(abs_path, 'rb') as f:
                 if os.fstat(f.fileno()).st_nlink != 1:
-                    self.response.set_status(403)
-                    return
+                    abort(403)
                 content_type = mimetypes.guess_type(abs_path)[0]
+                headers = {'X-Content-Type-Options': 'nosniff'}
                 if self.root_dir != 'local' or content_type not in _INLINE_IMAGE_TYPES:
                     content_type = 'application/octet-stream'
-                    self.response.headers['Content-Disposition'] = 'attachment'
-                self.response.content_type = content_type
-                self.response.headers['X-Content-Type-Options'] = 'nosniff'
-                self.response.out.write(f.read())
+                    headers['Content-Disposition'] = 'attachment'
+                return Response(f.read(), mimetype=content_type, headers=headers)
         except ValueError:
-            self.response.set_status(403)
-        except (IOError, OSError):
-            self.response.set_status(404)
+            abort(403)
+        except OSError:
+            abort(404)
 
 
 class AppStaticFileHandler(StaticFileHandler):

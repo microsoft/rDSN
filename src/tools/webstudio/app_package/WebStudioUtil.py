@@ -1,8 +1,7 @@
-from WebStudioLib import *
+import os
 
-#path helper functions
 def GetWebStudioDirPath():
-    return os.path.dirname(os.path.abspath(inspect.getfile(inspect.currentframe())))
+    return os.path.dirname(os.path.abspath(__file__))
 
 
 def GetLocalDataDirectory():

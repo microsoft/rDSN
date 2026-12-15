@@ -1,7 +1,5 @@
-import io
 import os
 import stat
-import sys
 
 
 def PathIsWithin(directory, path):
@@ -18,43 +16,8 @@ def SafeJoin(base_path, *paths):
     return target_path
 
 
-if os.name == 'nt':
-    import ctypes
-    from ctypes import wintypes
-
-    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    _create_file = _kernel32.CreateFileW
-    _create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
-                             wintypes.HANDLE)
-    _create_file.restype = wintypes.HANDLE
-    _final_path = _kernel32.GetFinalPathNameByHandleW
-    _final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
-    _final_path.restype = wintypes.DWORD
-    _close_handle = _kernel32.CloseHandle
-    _close_handle.argtypes = (wintypes.HANDLE,)
-    _close_handle.restype = wintypes.BOOL
-
-    def ResolvePath(path):
-        # Python 2's Windows realpath does not resolve junctions or symlinks.
-        if isinstance(path, bytes):
-            path = path.decode(sys.getfilesystemencoding())
-        share_all, open_existing, open_directory = 7, 3, 0x02000000
-        handle = _create_file(path, 0, share_all, None, open_existing, open_directory, None)
-        if handle == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            size = _final_path(handle, None, 0, 0)
-            if not size:
-                raise ctypes.WinError(ctypes.get_last_error())
-            result = ctypes.create_unicode_buffer(size)
-            if not 0 < _final_path(handle, result, size, 0) < size:
-                raise ValueError('Could not resolve the workspace path.')
-            return result.value
-        finally:
-            _close_handle(handle)
-else:
-    ResolvePath = os.path.realpath
+def ResolvePath(path):
+    return os.path.realpath(path, strict=True)
 
 
 def _valid_name(name):
@@ -104,7 +67,7 @@ def _check_regular_file(info):
 
 def ReadWorkspaceFile(directory, file_name):
     path, _ = _file_path(directory, file_name)
-    with io.open(path, encoding='utf-8') as file_handle:
+    with open(path, encoding='utf-8') as file_handle:
         _check_regular_file(os.fstat(file_handle.fileno()))
         return file_handle.read()
 
