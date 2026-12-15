@@ -124,6 +124,16 @@ class FileAccessTest(unittest.TestCase):
         self.assertEqual(200, self._edit(content=b'').status_int)
         self.assertEqual(b'', self._read(self.settings))
 
+    def test_editor_reads_require_authentication_and_confinement(self):
+        location = '/editor.html?' + urlencode({
+            'working_dir': self.config_dir, 'file_name': self.settings_name,
+        })
+        response = self._request(location, authenticated=False)
+        self.assertEqual(401, response.status_int)
+        self.assertNotIn(self.original.strip(), response.body)
+        location = '/editor.html?' + urlencode({'working_dir': '../workspace'})
+        self.assertEqual(400, self._request(location).status_int)
+
     def test_editor_rejects_missing_files_and_invalid_path_components(self):
         self.assertEqual(404, self._edit(name='missing.ini').status_int)
         self.assertEqual(400, self._edit(name='').status_int)

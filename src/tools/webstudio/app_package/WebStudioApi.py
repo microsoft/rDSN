@@ -1,6 +1,9 @@
+import logging
+
 from WebStudioLib import *
 from WebStudioUtil import *
 from WebStudioBase import *
+from WebStudioScenarios import SCENARIO_FIELDS, SCENARIO_PASSWORD_ENV
 
 sqlDataType = {}
 sqlDataType['counter_view'] = {
@@ -29,18 +32,6 @@ sqlDataType['app_package'] = {
     ],
 }
 
-sqlDataType['cmd_scenario'] = {
-    'elems': [
-        {'name': 'name','type': 'text'},
-        {'name': 'author','type': 'text'},
-        {'name': 'description','type': 'text'},
-        {'name': 'machines','type': 'text'},
-        {'name': 'cmdtext','type': 'text'},
-        {'name': 'interval','type': 'text'},
-        {'name': 'times','type': 'text'},
-    ],
-}
-
 TCreate = jinja2.Template('CREATE TABLE IF NOT EXISTS {{dataType}} ({% for elem in elems %}{{elem.name}} {{elem.type}}{% if not loop.last %},{% endif %}{% endfor %});')
 
 def sqlOp(op='',dataType='',dataName='',val_list=''):
@@ -48,11 +39,11 @@ def sqlOp(op='',dataType='',dataName='',val_list=''):
     if dataType not in sqlDataType:
         raise ValueError("Invalid data type: %s" % dataType)
 
-    local_dir = os.path.join(GetWebStudioDirPath(),'local')
+    local_dir = GetLocalDataDirectory()
     if not os.path.exists(local_dir):
         os.makedirs(local_dir)
 
-    conn = sqlite3.connect(os.path.join(GetWebStudioDirPath(),'local','data.db'))
+    conn = sqlite3.connect(os.path.join(local_dir, 'data.db'))
     c = conn.cursor()
     
     c.execute(TCreate.render({'dataType':dataType,'elems': sqlDataType[dataType]['elems']}))
@@ -73,11 +64,6 @@ def sqlOp(op='',dataType='',dataName='',val_list=''):
     conn.commit()
     conn.close()
     return res
-
-class ApiBashHandler(BaseHandler):
-    def get(self):
-        self.response.set_status(403)
-        self.response.write('Bash API is disabled')
 
 class ApiPsutilHandler(BaseHandler):
     def get(self):
@@ -163,29 +149,73 @@ class ApiDelPackHandler(BaseHandler):
         except:
             self.response.write('fail')
 
-class ApiSaveScenarioHandler(BaseHandler):
+class ScenarioHandler(BaseHandler):
+    @property
+    def scenario_store(self):
+        return self.app.registry.get('scenario_store')
+
+    def _require_scenario_access(self):
+        if self.scenario_store is None:
+            self._text_error(403, 'Saved scenarios are not configured.')
+            return False
+        return self._require_operator_access(
+            SCENARIO_PASSWORD_ENV, 'WebStudio scenarios', 'Saved scenarios are not configured.',
+            same_origin=self.request.method == 'POST')
+
+    def _storage_error(self):
+        logging.exception('WebStudio scenario storage operation failed.')
+        self._text_error(500, 'The scenario storage operation failed.')
+
+
+class ApiSaveScenarioHandler(ScenarioHandler):
     def post(self):
-        sqlOp(op='save',dataType='cmd_scenario',val_list=[
-                self.request.get('name'),
-                self.request.get('author'),
-                self.request.get('description'),
-                self.request.get('machines'),
-                self.request.get('cmdtext'),
-                self.request.get('interval'),
-                self.request.get('times')
-        ])
+        if not self._require_scenario_access():
+            return
+        scenario = {field: self.request.POST.get(field, '') for field in SCENARIO_FIELDS}
+        if (not all(isinstance(value, (bytes, type(u''))) for value in scenario.values()) or
+                not scenario['name'].strip()):
+            self._text_error(400, 'Provide a scenario name and text fields.')
+            return
+        try:
+            self.scenario_store.save(scenario)
+        except UnicodeError:
+            self._text_error(400, 'Scenario fields must be UTF-8 text.')
+            return
+        except sqlite3.Error:
+            self._storage_error()
+            return
 
         self.response.write('success')
 
-class ApiLoadScenarioHandler(BaseHandler):
-    def post(self): 
-        scenarioList = []
-        for scenario in sqlOp(op='load',dataType='cmd_scenario'):
-            scenarioList.append({'name':scenario[0],'author':scenario[1],'description':scenario[2],'machines':scenario[3],'cmdtext':scenario[4],'interval':scenario[5],'times':scenario[6]})
 
-        self.SendJson(scenarioList)
-class ApiDelScenarioHandler(BaseHandler):
-    def post(self): 
-        sqlOp(op='delete',dataType='cmd_scenario',dataName=self.request.get('name'))
+class ApiLoadScenarioHandler(ScenarioHandler):
+    def post(self):
+        if not self._require_scenario_access():
+            return
+        try:
+            scenarios = self.scenario_store.load()
+        except (sqlite3.Error, ValueError):
+            self._storage_error()
+            return
+        self.response.content_type = 'application/json'
+        self.response.write(json.dumps(scenarios))
+
+
+class ApiDelScenarioHandler(ScenarioHandler):
+    def post(self):
+        if not self._require_scenario_access():
+            return
+        name = self.request.POST.get('name', '')
+        if not isinstance(name, (bytes, type(u''))) or not name.strip():
+            self._text_error(400, 'Provide a scenario name.')
+            return
+        try:
+            self.scenario_store.delete(name)
+        except UnicodeError:
+            self._text_error(400, 'Scenario names must be UTF-8 text.')
+            return
+        except sqlite3.Error:
+            self._storage_error()
+            return
 
         self.response.write('success')

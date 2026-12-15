@@ -4,7 +4,7 @@ import stat
 import sys
 
 
-def _inside(directory, path):
+def PathIsWithin(directory, path):
     directory = os.path.normcase(directory)
     path = os.path.normcase(path)
     return path == directory or path.startswith(os.path.join(directory, ''))
@@ -13,7 +13,7 @@ def _inside(directory, path):
 def SafeJoin(base_path, *paths):
     base_path = os.path.realpath(base_path)
     target_path = os.path.realpath(os.path.join(base_path, *paths))
-    if not _inside(base_path, target_path):
+    if not PathIsWithin(base_path, target_path):
         raise ValueError('Path is outside the allowed directory.')
     return target_path
 
@@ -35,7 +35,7 @@ if os.name == 'nt':
     _close_handle.argtypes = (wintypes.HANDLE,)
     _close_handle.restype = wintypes.BOOL
 
-    def _real_path(path):
+    def ResolvePath(path):
         # Python 2's Windows realpath does not resolve junctions or symlinks.
         if isinstance(path, bytes):
             path = path.decode(sys.getfilesystemencoding())
@@ -54,7 +54,7 @@ if os.name == 'nt':
         finally:
             _close_handle(handle)
 else:
-    _real_path = os.path.realpath
+    ResolvePath = os.path.realpath
 
 
 def _valid_name(name):
@@ -64,21 +64,25 @@ def _valid_name(name):
 
 
 def _workspace_child(directory, *parts):
-    path = _real_path(os.path.join(directory, *parts))
-    if not _inside(directory, path):
+    path = ResolvePath(os.path.join(directory, *parts))
+    if not PathIsWithin(directory, path):
         raise ValueError('Path is outside the workspace.')
     return path
 
 
-def WorkspaceDirectory(working_dir, installation_dir):
-    root = _real_path(os.getcwd())
-    installation_dir = _real_path(installation_dir)
-    if _inside(root, installation_dir) or _inside(installation_dir, root):
-        raise ValueError('Start WebStudio from a workspace separate from its installation.')
+def ResolveRelativePath(directory, working_dir):
     parts = working_dir.split('/') if working_dir else []
     if not all(_valid_name(part) for part in parts):
         raise ValueError('Select a relative workspace directory.')
-    return _workspace_child(root, *parts)
+    return _workspace_child(directory, *parts)
+
+
+def WorkspaceDirectory(working_dir, installation_dir):
+    root = ResolvePath(os.getcwd())
+    installation_dir = ResolvePath(installation_dir)
+    if PathIsWithin(root, installation_dir) or PathIsWithin(installation_dir, root):
+        raise ValueError('Start WebStudio from a workspace separate from its installation.')
+    return ResolveRelativePath(root, working_dir)
 
 
 def _file_path(directory, file_name, allow_create=False):

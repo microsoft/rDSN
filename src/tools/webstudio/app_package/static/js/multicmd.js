@@ -17,6 +17,11 @@ var machineList = Vue.extend({
   }
 })
 
+function showScenarioError(component, xhr) {
+    component.info = xhr.responseText || "Error: lost connection to the server";
+    $('#info-modal').modal('show');
+}
+
 var save_modal_template = Vue.extend({
   template: '#save-modal-template',
   props: ['scenario_name','name','author','description','machines','cmdtext','interval','times','info'],
@@ -44,10 +49,8 @@ var save_modal_template = Vue.extend({
                 $('#info-modal').modal('show');
             }
         )
-        .fail(function() {
-            thisp.info = "Error: lost connection to the server";
-            $('#info-modal').modal('show');
-            return;
+        .fail(function(xhr) {
+            showScenarioError(thisp, xhr);
         });
     }
   }
@@ -55,7 +58,7 @@ var save_modal_template = Vue.extend({
 
 var load_modal_template = Vue.extend({
   template: '#load-modal-template',
-  props: ['scenario_name','scenarios','name','description','author','machines','cmdtext','interval','times'],
+  props: ['scenario_name','scenarios','name','description','author','machines','cmdtext','interval','times','info'],
   methods: {
     load: function (scenario) {
         this.name = scenario.name;
@@ -82,7 +85,10 @@ var load_modal_template = Vue.extend({
                 }
             }
         }
-        );
+        ).fail(function(xhr) {
+            $('#load-modal').modal('hide');
+            showScenarioError(thisp, xhr);
+        });
     }
   }
 })
@@ -94,8 +100,7 @@ var modal_button_template = Vue.extend({
     init: function () {
         var thisp = this;
         $.post("/api/scenario/load", {
-            }, function(data){
-                var message = JSON.parse(data);
+            }, function(message){
                 thisp.scenarios = [];
                 for (var i = 0; i < message.length; i++) {
                     thisp.scenarios.push({
@@ -111,10 +116,8 @@ var modal_button_template = Vue.extend({
                 $('#load-modal').modal('show');
             }
         )
-        .fail(function() {
-            thisp.info = "Error: lost connection to the server";
-            $('#info-modal').modal('show');
-            return;
+        .fail(function(xhr) {
+            showScenarioError(thisp, xhr);
         });
     }
   }
