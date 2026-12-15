@@ -26,7 +26,11 @@ for /l %%x in (1, 1, 8) do call :start_daemon %%x
 popd
 
 REM START web studio
-start python %bin_dir%\..\..\webstudio\rDSN.WebStudio.py 
+IF DEFINED VIRTUAL_ENV (
+    start "" "%VIRTUAL_ENV%\Scripts\python.exe" "%bin_dir%..\..\webstudio\rDSN.WebStudio.py"
+) ELSE (
+    start "" py -3 "%bin_dir%..\..\webstudio\rDSN.WebStudio.py"
+)
 
 ECHO Now you can visit http://localhost:8088 to start playing with rDSN ...
 

@@ -35,7 +35,7 @@ done
 popd
 
 # START web studio
-python $DSN_ROOT/webstudio/rDSN.WebStudio.py &
+python3 "$DSN_ROOT/webstudio/rDSN.WebStudio.py" &
 
 echo Now you can visit http://localhost:8088 to start playing with rDSN ...
 

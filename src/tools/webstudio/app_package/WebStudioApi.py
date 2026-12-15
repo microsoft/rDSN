@@ -1,9 +1,18 @@
+from contextlib import closing
 import logging
+import os
+import shutil
+import sqlite3
 
-from WebStudioLib import *
-from WebStudioUtil import *
-from WebStudioBase import *
-from WebStudioScenarios import SCENARIO_FIELDS, SCENARIO_PASSWORD_ENV
+from flask import current_app, jsonify, request
+from flask.views import MethodView
+from jinja2 import Template
+import psutil
+
+from .WebStudioBase import json_text_response, require_operator_access, text_response
+from .WebStudioScenarios import SCENARIO_FIELDS, SCENARIO_PASSWORD_ENV
+from .WebStudioStatic import PublicFilePath
+from .WebStudioUtil import GetLocalDataDirectory
 
 sqlDataType = {}
 sqlDataType['counter_view'] = {
@@ -32,7 +41,7 @@ sqlDataType['app_package'] = {
     ],
 }
 
-TCreate = jinja2.Template('CREATE TABLE IF NOT EXISTS {{dataType}} ({% for elem in elems %}{{elem.name}} {{elem.type}}{% if not loop.last %},{% endif %}{% endfor %});')
+TCreate = Template('CREATE TABLE IF NOT EXISTS {{dataType}} ({% for elem in elems %}{{elem.name}} {{elem.type}}{% if not loop.last %},{% endif %}{% endfor %});')
 
 def sqlOp(op='',dataType='',dataName='',val_list=''):
     res = None
@@ -40,182 +49,149 @@ def sqlOp(op='',dataType='',dataName='',val_list=''):
         raise ValueError("Invalid data type: %s" % dataType)
 
     local_dir = GetLocalDataDirectory()
-    if not os.path.exists(local_dir):
-        os.makedirs(local_dir)
+    os.makedirs(local_dir, exist_ok=True)
 
-    conn = sqlite3.connect(os.path.join(local_dir, 'data.db'))
-    c = conn.cursor()
-    
-    c.execute(TCreate.render({'dataType':dataType,'elems': sqlDataType[dataType]['elems']}))
-    if op == 'save':
-        placeholders = ','.join(['?' for _ in val_list])
-        c.execute("DELETE FROM %s WHERE name = ?" % dataType, (val_list[0],))
-        c.execute("INSERT INTO %s VALUES (%s)" % (dataType, placeholders), val_list)
-    elif op == 'load':
-        c.execute("SELECT * FROM %s" % dataType)
-        res = list(c.fetchall())
-    elif op == 'delete':
-        c.execute("DELETE FROM %s WHERE name = ?" % dataType, (dataName,))
-    elif op == 'detail':
-        c.execute("SELECT * FROM %s WHERE name = ?" % dataType, (dataName,))
-        row = c.fetchone()
-        res = list(row) if row else []
-        
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(os.path.join(local_dir, 'data.db'))) as conn, conn:
+        conn.execute(TCreate.render({'dataType': dataType, 'elems': sqlDataType[dataType]['elems']}))
+        if op == 'save':
+            placeholders = ','.join('?' for _ in val_list)
+            conn.execute("DELETE FROM %s WHERE name = ?" % dataType, (val_list[0],))
+            conn.execute("INSERT INTO %s VALUES (%s)" % (dataType, placeholders), val_list)
+        elif op == 'load':
+            res = conn.execute("SELECT * FROM %s" % dataType).fetchall()
+        elif op == 'delete':
+            conn.execute("DELETE FROM %s WHERE name = ?" % dataType, (dataName,))
+        elif op == 'detail':
+            row = conn.execute("SELECT * FROM %s WHERE name = ?" % dataType, (dataName,)).fetchone()
+            res = list(row) if row else []
     return res
 
-class ApiPsutilHandler(BaseHandler):
+class ApiPsutilHandler(MethodView):
     def get(self):
-        queryRes = {}
-        queryRes['cpu'] = psutil.cpu_percent(interval=1);
-        queryRes['memory'] = psutil.virtual_memory()[2];
-        queryRes['disk'] = psutil.disk_usage('/')[3];
-        queryRes['networkio'] = psutil.net_io_counters()
-        self.response.write(json.dumps(queryRes))
+        return json_text_response({
+            'cpu': psutil.cpu_percent(interval=1),
+            'memory': psutil.virtual_memory().percent,
+            'disk': psutil.disk_usage('/').percent,
+            'networkio': psutil.net_io_counters(),
+        })
 
-class ApiSaveViewHandler(BaseHandler):
+class ApiSaveViewHandler(MethodView):
     def post(self):
-        sqlOp(op='save',dataType='counter_view',val_list=[
-                self.request.get('name'),
-                self.request.get('author'),
-                self.request.get('description'),
-                self.request.get('counterList'),
-                self.request.get('graphtype'),
-                self.request.get('interval')
+        values = request.values
+        sqlOp(op='save', dataType='counter_view', val_list=[
+            values.get(field, '') for field in
+            ('name', 'author', 'description', 'counterList', 'graphtype', 'interval')
         ])
+        return text_response(f'view "{values.get("name", "")}" is successfully saved!')
 
-        self.response.write('view "'+ self.request.get('name') +'" is successfully saved!')
-
-class ApiLoadViewHandler(BaseHandler):
-    def post(self): 
+class ApiLoadViewHandler(MethodView):
+    def post(self):
         viewList = []
         for view in sqlOp(op='load',dataType='counter_view'):
             viewList.append({'name':view[0],'author':view[1],'description':view[2],'counterList':view[3],'graphtype':view[4],'interval':view[5]})
+        return json_text_response(viewList)
 
-        self.SendJson(viewList)
-
-class ApiDelViewHandler(BaseHandler):
-    def post(self): 
-        sqlOp(op='delete',dataType='counter_view',dataName=self.request.get('name'))
-
-        self.response.write('success')
-
-class ApiLoadPackHandler(BaseHandler):
+class ApiDelViewHandler(MethodView):
     def post(self):
-        pack_dir = os.path.join(GetWebStudioDirPath(),'local','packages')
-        if not os.path.exists(pack_dir):
-            os.makedirs(pack_dir)
+        sqlOp(op='delete', dataType='counter_view', dataName=request.values.get('name', ''))
+        return text_response('success')
+
+class ApiLoadPackHandler(MethodView):
+    def post(self):
+        os.makedirs(os.path.join(GetLocalDataDirectory(), 'packages'), exist_ok=True)
 
         packList = []
         for pack in sqlOp(op='load',dataType='app_package'):
             packList.append({'name':pack[0],'author':pack[1], 'parameters':pack[6], 'if_stateful':pack[7],'file_name':pack[8],'icon_name':pack[9]})
-        
-        self.SendJson(packList)    
+        return json_text_response(packList)
 
-class ApiPackDetailHandler(BaseHandler):
+class ApiPackDetailHandler(MethodView):
     def post(self):
-        pack_info = sqlOp(op='detail',dataType='app_package',dataName=self.request.get('id'))
-
-        if pack_info == [] :
-            self.response.write('cannot find the package : ' + self.request.get('id'))
-            return
-
-        ret = {'name' : pack_info[0], \
-            'author' : pack_info[1], \
-            'description' : pack_info[2], \
-            'schema_info' : pack_info[3], \
-            'schema_type' : pack_info[4], \
-            'rpc_type' : pack_info[5], \
-            'parameters' : pack_info[6], \
-            'is_stateful' : pack_info[7], \
-            'file_name' : pack_info[8], \
-            'icon_name' : pack_info[9]};
-
-        self.SendJson(ret)
+        pack_id = request.values.get('id', '')
+        pack_info = sqlOp(op='detail', dataType='app_package', dataName=pack_id)
+        if not pack_info:
+            return text_response('cannot find the package : ' + pack_id)
+        return json_text_response(dict(zip(
+            ('name', 'author', 'description', 'schema_info', 'schema_type', 'rpc_type',
+             'parameters', 'is_stateful', 'file_name', 'icon_name'), pack_info)))
 
 
-class ApiDelPackHandler(BaseHandler):
+class ApiDelPackHandler(MethodView):
     def post(self):
-        packName = self.request.get('name')
+        pack_name = request.values.get('name', '')
+        try:
+            packages_dir = PublicFilePath('local', '')
+            if PublicFilePath('local', pack_name) == packages_dir:
+                return text_response('Select a package to remove.', 400)
+            shutil.rmtree(os.path.join(packages_dir, pack_name))
+        except ValueError as error:
+            return text_response(str(error), 400)
+        except FileNotFoundError:
+            return text_response('The package directory does not exist.', 404)
+        except OSError:
+            logging.exception('WebStudio could not remove the package.')
+            return text_response('The package could not be removed.', 500)
+        sqlOp(op='delete', dataType='app_package', dataName=pack_name)
+        return text_response('success')
 
-        sqlOp(op='delete',dataType='app_package',dataName=packName)
-
-        try:            
-            pack_dir = os.path.join(GetWebStudioDirPath(),'local','packages', packName);
-            shutil.rmtree(pack_dir)
-            print("remove " + pack_dir)
-            self.response.write('success')
-        except:
-            self.response.write('fail')
-
-class ScenarioHandler(BaseHandler):
+class ScenarioHandler(MethodView):
     @property
     def scenario_store(self):
-        return self.app.registry.get('scenario_store')
+        return current_app.extensions.get('scenario_store')
 
     def _require_scenario_access(self):
         if self.scenario_store is None:
-            self._text_error(403, 'Saved scenarios are not configured.')
-            return False
-        return self._require_operator_access(
+            return text_response('Saved scenarios are not configured.', 403)
+        return require_operator_access(
             SCENARIO_PASSWORD_ENV, 'WebStudio scenarios', 'Saved scenarios are not configured.',
-            same_origin=self.request.method == 'POST')
+            same_origin=request.method == 'POST')
 
     def _storage_error(self):
         logging.exception('WebStudio scenario storage operation failed.')
-        self._text_error(500, 'The scenario storage operation failed.')
+        return text_response('The scenario storage operation failed.', 500)
 
 
 class ApiSaveScenarioHandler(ScenarioHandler):
     def post(self):
-        if not self._require_scenario_access():
-            return
-        scenario = {field: self.request.POST.get(field, '') for field in SCENARIO_FIELDS}
-        if (not all(isinstance(value, (bytes, type(u''))) for value in scenario.values()) or
-                not scenario['name'].strip()):
-            self._text_error(400, 'Provide a scenario name and text fields.')
-            return
+        denied = self._require_scenario_access()
+        if denied is not None:
+            return denied
+        scenario = {field: request.form.get(field, '') for field in SCENARIO_FIELDS}
+        if not scenario['name'].strip() or any(field in request.files for field in SCENARIO_FIELDS):
+            return text_response('Provide a scenario name and text fields.', 400)
         try:
             self.scenario_store.save(scenario)
         except UnicodeError:
-            self._text_error(400, 'Scenario fields must be UTF-8 text.')
-            return
+            return text_response('Scenario fields must be UTF-8 text.', 400)
         except sqlite3.Error:
-            self._storage_error()
-            return
-
-        self.response.write('success')
+            return self._storage_error()
+        return text_response('success')
 
 
 class ApiLoadScenarioHandler(ScenarioHandler):
     def post(self):
-        if not self._require_scenario_access():
-            return
+        denied = self._require_scenario_access()
+        if denied is not None:
+            return denied
         try:
             scenarios = self.scenario_store.load()
         except (sqlite3.Error, ValueError):
-            self._storage_error()
-            return
-        self.response.content_type = 'application/json'
-        self.response.write(json.dumps(scenarios))
+            return self._storage_error()
+        return jsonify(scenarios)
 
 
 class ApiDelScenarioHandler(ScenarioHandler):
     def post(self):
-        if not self._require_scenario_access():
-            return
-        name = self.request.POST.get('name', '')
-        if not isinstance(name, (bytes, type(u''))) or not name.strip():
-            self._text_error(400, 'Provide a scenario name.')
-            return
+        denied = self._require_scenario_access()
+        if denied is not None:
+            return denied
+        name = request.form.get('name', '')
+        if not name.strip() or 'name' in request.files:
+            return text_response('Provide a scenario name.', 400)
         try:
             self.scenario_store.delete(name)
         except UnicodeError:
-            self._text_error(400, 'Scenario names must be UTF-8 text.')
-            return
+            return text_response('Scenario names must be UTF-8 text.', 400)
         except sqlite3.Error:
-            self._storage_error()
-            return
-
-        self.response.write('success')
+            return self._storage_error()
+        return text_response('success')

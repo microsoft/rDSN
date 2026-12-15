@@ -2,17 +2,36 @@
 
 ## Installation
 
-To start rDSN.WebStudio, you should install python 2.7.11+, and run the following commands.
+WebStudio requires **Python 3.12 or later**. Python 2 is no longer supported.
+From the WebStudio directory, install the dependencies into a virtual environment
+and start the Flask application:
 
-```
-python -m pip install --upgrade pip
+```sh
+python3 -m venv "$HOME/.venvs/rdsn-webstudio"
+source "$HOME/.venvs/rdsn-webstudio/bin/activate"
 python -m pip install -r requirement.txt
+python rDSN.WebStudio.py
 ```
 
-Start `rDSN.WebStudio.py` and visit `http://localhost:8088`. WebStudio listens
-on loopback (`127.0.0.1`) by default. To serve on another interface, set
-`DSN_WEBSTUDIO_HOST` explicitly and keep access behind a trusted HTTPS proxy
-or private network. Do not expose WebStudio directly to the public internet.
+On Windows, use PowerShell:
+
+```powershell
+$venv = "$HOME\.venvs\rdsn-webstudio"
+py -3 -m venv $venv
+& "$venv\Scripts\python.exe" -m pip install -r requirement.txt
+& "$venv\Scripts\python.exe" .\rDSN.WebStudio.py
+```
+
+Visit `http://localhost:8088`. An optional port argument overrides `8088`.
+WebStudio listens on loopback (`127.0.0.1`) by default. To serve on another
+interface, set `DSN_WEBSTUDIO_HOST` explicitly and keep access behind a trusted
+HTTPS proxy or private network. Do not expose WebStudio directly to the public
+internet.
+
+When upgrading from Python 2, reinstall the dependencies in the new environment
+and keep the existing `app_package/local` data directory and scenario key.
+The legacy Windows publisher's native Python bridge for external WebStudio
+archives is not part of this port. Run this version as a standalone process.
 
 ### File editor and uploads
 
