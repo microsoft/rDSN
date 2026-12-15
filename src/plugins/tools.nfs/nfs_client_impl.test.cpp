@@ -3,6 +3,9 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -11,6 +14,16 @@
 namespace dsn {
 namespace service {
 namespace {
+
+std::string create_export_source(const std::string &name)
+{
+    const auto path = utils::filesystem::path_combine("data", name);
+    EXPECT_TRUE(utils::filesystem::remove_path(path));
+    EXPECT_TRUE(utils::filesystem::create_directory(path));
+    std::string absolute;
+    EXPECT_TRUE(utils::filesystem::get_absolute_path(path, absolute));
+    return absolute;
+}
 
 error_code copy_remote_files(const rpc_address &remote,
                              const std::string &source_dir,
@@ -103,11 +116,9 @@ TEST(tools_nfs, copy_helpers_validate_configuration_and_write_results)
 TEST(tools_nfs, empty_directory_copy_completes)
 {
     ASSERT_TRUE(utils::test::prepare_test_tmp_dir("dsn.tools.nfs.empty_directory"));
-    const std::string source =
-        utils::test::test_tmp_path("dsn.tools.nfs.empty_directory", "source");
+    const auto source = create_export_source("nfs_empty");
     const std::string destination =
         utils::test::test_tmp_path("dsn.tools.nfs.empty_directory", "destination");
-    ASSERT_TRUE(utils::filesystem::create_directory(source));
 
     EXPECT_EQ(ERR_OK,
               copy_remote_directory(rpc_address("127.0.0.1", 20101), source, destination));
@@ -116,11 +127,9 @@ TEST(tools_nfs, empty_directory_copy_completes)
 TEST(tools_nfs, overwrite_policy_preserves_or_truncates_existing_file)
 {
     ASSERT_TRUE(utils::test::prepare_test_tmp_dir("dsn.tools.nfs.overwrite"));
-    const std::string source =
-        utils::test::test_tmp_path("dsn.tools.nfs.overwrite", "source");
+    const auto source = create_export_source("nfs_overwrite");
     const std::string destination =
         utils::test::test_tmp_path("dsn.tools.nfs.overwrite", "destination");
-    ASSERT_TRUE(utils::filesystem::create_directory(source));
     ASSERT_TRUE(utils::filesystem::create_directory(destination));
 
     const std::string file_name = "data";
@@ -135,6 +144,64 @@ TEST(tools_nfs, overwrite_policy_preserves_or_truncates_existing_file)
 
     EXPECT_EQ(ERR_OK, copy_remote_files(remote, source, {file_name}, destination, true));
     EXPECT_EQ("new", read_file(utils::filesystem::path_combine(destination, file_name)));
+}
+
+TEST(tools_nfs, directory_listing_uses_export_relative_names)
+{
+    ASSERT_TRUE(utils::test::prepare_test_tmp_dir("dsn.tools.nfs.relative_names"));
+    const auto source = create_export_source("nfs_relative_names");
+    const auto subfolder = utils::filesystem::path_combine(source, "target");
+#if !defined(_WIN32)
+    const auto link = utils::filesystem::path_combine(source, "link");
+    ASSERT_EQ(0, ::symlink("target", link.c_str()));
+#endif
+    ASSERT_TRUE(utils::filesystem::create_directory(subfolder));
+    write_file(utils::filesystem::path_combine(subfolder, "notes"), "fixture");
+    const auto destination = utils::test::test_tmp_path("dsn.tools.nfs.relative_names", "destination");
+    EXPECT_EQ(ERR_OK, copy_remote_directory(
+                          rpc_address("127.0.0.1", 20101), "nfs_relative_names", destination));
+#if !defined(_WIN32)
+    EXPECT_EQ(0, ::unlink(link.c_str()));
+    EXPECT_FALSE(utils::filesystem::path_exists(utils::filesystem::path_combine(destination, "link")));
+#endif
+    EXPECT_EQ("fixture", read_file(utils::filesystem::path_combine(destination, "target/notes")));
+}
+
+TEST(tools_nfs, rejects_file_names_outside_the_export_selection)
+{
+    ASSERT_TRUE(utils::test::prepare_test_tmp_dir("dsn.tools.nfs.invalid_file"));
+    const auto source = create_export_source("nfs_invalid_file");
+    write_file(utils::filesystem::path_combine(source, "notes"), "fixture");
+    std::string absolute_file;
+    ASSERT_TRUE(utils::filesystem::get_absolute_path(
+        utils::filesystem::path_combine(source, "notes"), absolute_file));
+    const auto destination = utils::test::test_tmp_path("dsn.tools.nfs.invalid_file", "destination");
+    EXPECT_EQ(ERR_INVALID_PARAMETERS,
+              copy_remote_files(rpc_address("127.0.0.1", 20101),
+                                source, {absolute_file}, destination, false));
+}
+
+TEST(tools_nfs, rejects_sources_outside_the_configured_export)
+{
+    ASSERT_TRUE(utils::test::prepare_test_tmp_dir("dsn.tools.nfs.outside"));
+    const auto directory = utils::test::test_tmp_dir("dsn.tools.nfs.outside");
+    write_file(utils::filesystem::path_combine(directory, "notes"), "fixture");
+    std::string absolute;
+    ASSERT_TRUE(utils::filesystem::get_absolute_path(directory, absolute));
+    const auto destination = utils::filesystem::path_combine(directory, "destination");
+    EXPECT_EQ(ERR_INVALID_PARAMETERS,
+              copy_remote_directory(rpc_address("127.0.0.1", 20101), absolute, destination));
+    EXPECT_FALSE(utils::filesystem::directory_exists(destination));
+
+#if !defined(_WIN32)
+    const auto source = create_export_source("nfs_links");
+    const auto link = utils::filesystem::path_combine(source, "reference");
+    ASSERT_EQ(0, ::symlink(absolute.c_str(), link.c_str()));
+    EXPECT_EQ(ERR_INVALID_PARAMETERS,
+              copy_remote_directory(rpc_address("127.0.0.1", 20101), link, destination));
+    EXPECT_FALSE(utils::filesystem::directory_exists(destination));
+    EXPECT_EQ(0, ::unlink(link.c_str()));
+#endif
 }
 
 } // anonymous namespace

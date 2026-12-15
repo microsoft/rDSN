@@ -77,7 +77,8 @@ public:
     // when a two-way RPC call is made, register the requst id and the callback
     // which also registers a timer for timeout tracking
     //
-    void on_call(message_ex* request, rpc_response_task* call);
+    void on_call(network* net, message_ex* request, rpc_response_task* call);
+    void bind_session(message_ex* request, rpc_session* session);
 
     //
     // when a RPC response is received, call this function to trigger calback
@@ -87,7 +88,8 @@ public:
     //
     // we may receive an empty reply to early terminate the rpc
     //
-    bool on_recv_reply(network* net, uint64_t key, message_ex* reply, int delay_ms);
+    bool on_recv_reply(network* net, uint64_t key, message_ex* reply, int delay_ms,
+                       rpc_session* session = nullptr);
 
 private:
     friend class rpc_timeout_task;
@@ -100,6 +102,11 @@ private:
         rpc_response_task*    resp_task;
         task*                 timeout_task;
         uint64_t              timeout_ts_ms; // > 0 for auto-resent msgs
+        uint64_t              deadline_ms;
+        network*              net;
+        rpc_address           peer;
+        uint64_t              trace_id;
+        rpc_session_ptr       session;
     };
     typedef std::unordered_map<uint64_t, match_entry> rpc_requests;
     rpc_requests                  _requests[MATCHER_BUCKET_NR];
@@ -156,7 +163,7 @@ public:
     void call(message_ex* request, rpc_response_task* call);    
     void on_recv_request(network* net, message_ex* msg, int delay_ms);
     void reply(message_ex* response, error_code err = ERR_OK);
-    void forward(message_ex* request, rpc_address address);
+    error_code forward(message_ex* request, rpc_address address);
 
     //
     // information inquery
@@ -174,7 +181,7 @@ public:
     void call_group(rpc_address addr, message_ex* request, rpc_response_task* call);
 
     // call with ip address only
-    void call_ip(rpc_address addr, message_ex* request, rpc_response_task* call, bool reset_request_id = false, bool set_forwarded = false);
+    void call_ip(rpc_address addr, message_ex* request, rpc_response_task* call, bool reset_request_id = false);
 
     // call with explicit address
     void call_address(rpc_address addr, message_ex* request, rpc_response_task* call);

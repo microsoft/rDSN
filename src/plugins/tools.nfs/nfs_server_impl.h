@@ -46,15 +46,7 @@ namespace dsn {
             : public ::dsn::service::nfs_service, public ::dsn::serverlet<nfs_service_impl>
         {
         public:
-            nfs_service_impl(nfs_opts& opts) :
-                ::dsn::serverlet<nfs_service_impl>("nfs"), _opts(opts)
-            {
-                _file_close_timer = ::dsn::tasking::enqueue_timer(
-                    LPC_NFS_FILE_CLOSE_TIMER, 
-                    this,
-                    [this] {close_file();},
-                    std::chrono::milliseconds(opts.file_close_timer_interval_ms_on_server));
-            }
+            explicit nfs_service_impl(nfs_opts& opts);
             virtual ~nfs_service_impl() {}
 
         protected:
@@ -92,6 +84,7 @@ namespace dsn {
 
         private:
             nfs_opts  &_opts;
+            std::string _export_root;
 
             zlock _handles_map_lock;
             std::unordered_map <std::string, file_handle_info_on_server*> _handles_map; // cache file handles

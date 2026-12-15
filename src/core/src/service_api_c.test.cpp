@@ -962,10 +962,10 @@ TEST(core, dsn_nfs)
     // if in dsn_mimic_app() and nfs_io_mode == IOE_PER_QUEUE
     if (task::get_current_nfs() == nullptr) return;
 
-    ASSERT_TRUE(::dsn::utils::test::prepare_test_tmp_dir("dsn.core.nfs"));
-    const std::string nfs_test_dir = ::dsn::utils::test::test_tmp_path("dsn.core.nfs", "nfs_test_dir");
-    const std::string nfs_test_dir_copy =
-        ::dsn::utils::test::test_tmp_path("dsn.core.nfs", "nfs_test_dir_copy");
+    const std::string fixture = "data/nfs_copy_fixture";
+    ASSERT_TRUE(utils::filesystem::remove_path(fixture));
+    const auto nfs_test_dir = utils::filesystem::path_combine(fixture, "source");
+    const auto nfs_test_dir_copy = utils::filesystem::path_combine(fixture, "copy");
 
     ASSERT_FALSE(utils::filesystem::directory_exists(nfs_test_dir));
     ASSERT_FALSE(utils::filesystem::directory_exists(nfs_test_dir_copy));

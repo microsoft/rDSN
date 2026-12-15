@@ -47,6 +47,7 @@ namespace dsn
         rpc_group_address(const char* name);
         bool add(rpc_address addr);
         void set_leader(rpc_address addr);
+        bool accept_forwarded_leader(rpc_address addr);
         bool remove(rpc_address addr);
         bool contains(rpc_address addr);
         int count();
@@ -58,8 +59,8 @@ namespace dsn
         rpc_address leader() const { alr_t l(_lock); return _leader_index >= 0 ? _members[_leader_index] : _invalid; }
         void leader_forward();
         rpc_address possible_leader();
-        bool is_update_leader_automatically() const { return _update_leader_automatically; }
-        void set_update_leader_automatically(bool value) { _update_leader_automatically = value; }
+        bool is_update_leader_automatically() const { alr_t l(_lock); return _update_leader_automatically; }
+        void set_update_leader_automatically(bool value) { alw_t l(_lock); _update_leader_automatically = value; }
         const char* name() const { return _name.c_str(); }
         rpc_address address() const { return _group_address; }
 
@@ -153,6 +154,21 @@ namespace dsn
         if (_leader_index == -1)
             _leader_index = dsn_random32(0, (uint32_t)_members.size() - 1);
         return _members[_leader_index];
+    }
+
+    inline bool rpc_group_address::accept_forwarded_leader(rpc_address addr)
+    {
+        alw_t lock(_lock);
+        const auto member = std::find(_members.begin(), _members.end(), addr);
+        if (member == _members.end())
+        {
+            return false;
+        }
+        if (_update_leader_automatically)
+        {
+            _leader_index = static_cast<int>(member - _members.begin());
+        }
+        return true;
     }
 
     inline bool rpc_group_address::remove(rpc_address addr)

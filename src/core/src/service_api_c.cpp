@@ -1360,8 +1360,7 @@ DSN_API dsn_error_t dsn_rpc_forward(dsn_message_t request, dsn_address_t addr)
         return ::dsn::ERR_INVALID_STATE.get();
     }
 
-    rpc->forward(msg, target);
-    return ::dsn::ERR_OK.get();
+    return rpc->forward(msg, target).get();
     DSN_C_GUARD_END(::dsn::ERR_UNKNOWN.get())
 }
 

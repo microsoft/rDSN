@@ -42,6 +42,7 @@
 # include "message_parser_manager.h"
 # include "rpc_engine.h"
 # include <cstring>
+# include <mutex>
 # include <utility>
 
 # if defined(__TITLE__)
@@ -149,7 +150,7 @@ namespace dsn
             else if (msg->header->context.u.is_request 
                 && !msg->header->context.u.is_forwarded)
             {
-                _net.on_recv_reply(msg->header->id, nullptr, 0);
+                _matcher->on_recv_reply(&_net, msg->header->id, nullptr, 0, this);
             }
 
             // added in rpc_engine::reply (for server) or rpc_session::send_message (for client)
@@ -182,7 +183,7 @@ namespace dsn
             else if (rmsg->header->context.u.is_request
                 && !rmsg->header->context.u.is_forwarded)
             {
-                _net.on_recv_reply(rmsg->header->id, nullptr, 0);
+                _matcher->on_recv_reply(&_net, rmsg->header->id, nullptr, 0, this);
             }
 
             // added in rpc_engine::reply (for server) or rpc_session::send_message (for client)
@@ -293,13 +294,26 @@ namespace dsn
         msg->add_ref(); // released in on_send_completed
 
         msg->io_session = this;
+        if (is_client() && msg->header->context.u.is_request)
+        {
+            _matcher->bind_session(msg, this);
+        }
 
         dassert(_parser, "parser should not be null when send");
         _parser->prepare_on_send(msg);
 
         uint64_t sig;
         {
-            utils::auto_lock<utils::ex_lock_nr> l(_lock);
+            std::unique_lock<utils::ex_lock_nr> l(_lock);
+            // Accepted sessions never reconnect. A queued late reply would keep both
+            // the message and its session alive indefinitely.
+            if (!is_client() && is_disconnected())
+            {
+                l.unlock();
+                ddebug("dropping reply on a disconnected session, id = %" PRIu64, msg->header->id);
+                msg->release_ref();
+                return;
+            }
             msg->dl.insert_before(&_messages);
             ++_message_count;
 
@@ -473,16 +487,21 @@ namespace dsn
                 return false;
             }
 
-            dbg_dassert(!is_client(), "only rpc server session can recv rpc requests");
+            if (is_client())
+            {
+                dwarn("discarding RPC request on an outbound session");
+                delete msg;
+                return false;
+            }
             _net.on_recv_request(msg, delay_ms);
         }
-
-        // both rpc server session and rpc client session can receive rpc reply
-        // specially, rpc client session can receive general rpc reply,  
-        // and rpc server session can receive forwarded rpc reply  
+        else if (is_client())
+        {
+            _matcher->on_recv_reply(&_net, msg->header->id, msg, delay_ms, this);
+        }
         else
         {
-            _matcher->on_recv_reply(&_net, msg->header->id, msg, delay_ms);
+            delete msg;
         }
 
         return true;

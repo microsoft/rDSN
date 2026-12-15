@@ -104,6 +104,57 @@ namespace dsn {
         binary_writer& _writer;
     };
 
+    // Generated readers may allocate immediately after reading a container header.
+    class bounded_thrift_json_protocol final
+        : public ::apache::thrift::protocol::TVirtualProtocol<
+              bounded_thrift_json_protocol, ::apache::thrift::protocol::TJSONProtocol>
+    {
+    public:
+        bounded_thrift_json_protocol(const boost::shared_ptr<binary_reader_transport>& transport,
+                                     const binary_reader& reader)
+            : TVirtualProtocol(transport), _reader(reader)
+        {
+        }
+
+        uint32_t readListBegin(::apache::thrift::protocol::TType& element, uint32_t& size)
+        {
+            const auto consumed = TJSONProtocol::readListBegin(element, size);
+            check_size(size);
+            return consumed;
+        }
+
+        uint32_t readSetBegin(::apache::thrift::protocol::TType& element, uint32_t& size)
+        {
+            const auto consumed = TJSONProtocol::readSetBegin(element, size);
+            check_size(size);
+            return consumed;
+        }
+
+        uint32_t readMapBegin(::apache::thrift::protocol::TType& key,
+                              ::apache::thrift::protocol::TType& value,
+                              uint32_t& size)
+        {
+            const auto consumed = TJSONProtocol::readMapBegin(key, value, size);
+            check_size(size);
+            return consumed;
+        }
+
+    private:
+        void check_size(uint32_t size) const
+        {
+            // Each entry needs at least one byte; even the closing delimiter can be
+            // buffered by TJSONProtocol, but it cannot count as another entry.
+            const int remaining = _reader.get_remaining_size();
+            if ((remaining < 0) || (size > static_cast<uint32_t>(remaining)))
+            {
+                throw ::apache::thrift::protocol::TProtocolException(
+                    ::apache::thrift::protocol::TProtocolException::SIZE_LIMIT);
+            }
+        }
+
+        const binary_reader& _reader;
+    };
+
 #define DEFINE_THRIFT_BASE_TYPE_SERIALIZATION(TName, TRealName, TTag, TMethod) \
     inline uint32_t write_base(::apache::thrift::protocol::TProtocol* proto, const TName& val)\
     {\
@@ -861,7 +912,7 @@ namespace dsn {
     {
         ::dsn::binary_reader_transport trans(reader);
         boost::shared_ptr< ::dsn::binary_reader_transport> transport(&trans, [](::dsn::binary_reader_transport*) {});
-        ::apache::thrift::protocol::TJSONProtocol proto(transport);
+        bounded_thrift_json_protocol proto(transport, reader);
         unmarshall_thrift_internal(val, &proto);
     }
 }

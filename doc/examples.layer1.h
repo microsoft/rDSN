@@ -408,12 +408,15 @@ The cli tool provides a console with which developers can get information from a
 ```
 [core]
 cli_local = true
-cli_remote = true
+cli_remote = false
 ;logging_factory_name = dsn::tools::screen_logger
 ```
 
 // TODO: cli with fault injection, tracer, and profiler
-By using local or remote cli (via our bin tool ```dsn.cli```), you can get a console to query and/or control the local/remote processes. Note when using the remote cli, you need to use ```[core]tool=nativerun``` so remote cli can connect to it. On both cases, simply type 'help' to start.
+Use the local CLI or the `dsn.cli` tool to query and control processes. To
+enable the unauthenticated remote CLI on a trusted network, set
+`[core] cli_remote = true` with `tool = nativerun`. `config-dump` and `repeat`
+remain local-only. Type `help` to see the available commands.
 
 ### STEP 11. Check global correctness using global assertion across nodes
 

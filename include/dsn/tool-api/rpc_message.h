@@ -83,8 +83,7 @@ namespace dsn
         rpc_address       from_address; // always ipv4/v6 address,
                                         // generally, it is the from_node's primary address, except the
                                         // case described in message_ex::create_response()'s ATTENTION comment.
-                                        // the from_address is always the orignal client's address, it will
-                                        // not be changed in forwarding request.
+                                        // A forwarded request names the forwarding node at each hop.
         struct
         {
             int32_t  timeout_ms;     // rpc timeout in milliseconds
@@ -116,6 +115,8 @@ namespace dsn
         dsn_task_code_t        local_rpc_code;
         network_header_format  hdr_format;
         int                    send_retry_count;
+        std::string            http_origin;
+        bool                   http_preflight = false;
 
         // by message queuing
         dlink                  dl;

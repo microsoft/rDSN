@@ -653,6 +653,8 @@ message_ex* message_ex::copy(bool clone_content, bool copy_for_receive)
     msg->to_address = to_address;
     msg->local_rpc_code = local_rpc_code;
     msg->hdr_format = hdr_format;
+    msg->http_origin = http_origin;
+    msg->http_preflight = http_preflight;
 
     if (!copy_for_receive)
         msg->_is_read = _is_read;
@@ -815,16 +817,16 @@ message_ex* message_ex::create_response()
     hdr.hdr_crc32 = hdr.body_crc32 = CRC_INVALID;
     hdr.body_length = 0;
     hdr.context.u.is_request = false;
+    hdr.context.u.is_forwarded = false;
 
-    task_spec* sp = task_spec::get(local_rpc_code);
-    msg->local_rpc_code = sp->rpc_paired_code;
-    // ATTENTION: the 3rd argument of strncat is the maximum number of bytes to copy from the
-    // source, i.e. the space still available in the destination, NOT the total buffer size.
-    // Passing sizeof(hdr.rpc_name) here could overflow rpc_name (and corrupt the adjacent
-    // rpc_code field) when the rpc_name is close to DSN_MAX_TASK_CODE_NAME_LENGTH.
-    strncat(hdr.rpc_name, "_ACK", sizeof(hdr.rpc_name) - strlen(hdr.rpc_name) - 1);
-    hdr.rpc_code.local_code = msg->local_rpc_code;
-    hdr.rpc_code.local_hash = s_local_hash;
+    task_spec* sp = http_preflight ? nullptr : task_spec::get(local_rpc_code);
+    if (!http_preflight)
+    {
+        msg->local_rpc_code = sp->rpc_paired_code;
+        std::strncat(hdr.rpc_name, "_ACK", sizeof(hdr.rpc_name) - std::strlen(hdr.rpc_name) - 1);
+        hdr.rpc_code.local_code = msg->local_rpc_code;
+        hdr.rpc_code.local_hash = s_local_hash;
+    }
 
     // ATTENTION: the from_address may not be the primary address of this node
     // if there are more than one ports listened and the to_address is not equal to
@@ -833,9 +835,14 @@ message_ex* message_ex::create_response()
     msg->to_address = header->from_address;
     msg->io_session = io_session;
     msg->hdr_format = hdr_format;
+    msg->http_origin = http_origin;
+    msg->http_preflight = http_preflight;
 
     // join point
-    sp->on_rpc_create_response.execute(this, msg);
+    if (!http_preflight)
+    {
+        sp->on_rpc_create_response.execute(this, msg);
+    }
 
     return msg;
 }
