@@ -4,8 +4,10 @@ from WebStudioBase import *
 from WebStudioStatic import *
 from WebStudioPage import *
 from WebStudioApi import *
+from WebStudioScenarios import SCENARIO_KEY_ENV, SCENARIO_PASSWORD_ENV, ScenarioStore
 
-def start_http_server(portNum):  
+
+def create_application():
     debug_mode = os.environ.get('DSN_WEBSTUDIO_DEBUG', 'false').lower() == 'true'
     web_app = webapp2.WSGIApplication([
         ('/', PageMainHandler),
@@ -38,10 +40,17 @@ def start_http_server(portNum):
         ('/api/scenario/del', ApiDelScenarioHandler),
 
         ('/app/(.+)', AppStaticFileHandler),
-        ('/local/(.+)', LocalStaticFileHandler),
+        ('/local/packages/(.+)', LocalStaticFileHandler),
     ], debug=debug_mode)
+    scenario_key = os.environ.get(SCENARIO_KEY_ENV)
+    if scenario_key and os.environ.get(SCENARIO_PASSWORD_ENV):
+        db_path = os.path.join(GetLocalDataDirectory(), 'data.db')
+        web_app.registry['scenario_store'] = ScenarioStore(db_path, scenario_key)
 
-    static_app = webob.static.DirectoryApp(os.path.join(GetWebStudioDirPath(),"static"))
-    app_list = Cascade([static_app, web_app])
+    static_app = BundledAssetApp(os.path.join(GetWebStudioDirPath(), 'static'))
+    return Cascade([static_app, web_app])
 
-    httpserver.serve(app_list, host='0.0.0.0', port=str(portNum))
+
+def start_http_server(portNum):
+    host = os.environ.get('DSN_WEBSTUDIO_HOST', '127.0.0.1')
+    httpserver.serve(create_application(), host=host, port=str(portNum))

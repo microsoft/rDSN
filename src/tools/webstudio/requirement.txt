@@ -3,3 +3,4 @@ Paste
 webapp2
 jinja2
 psutil
+pycryptodomex>=3.23.0

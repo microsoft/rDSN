@@ -1,6 +1,4 @@
-import base64
 import errno
-import hmac
 import logging
 
 from WebStudioLib import *
@@ -8,6 +6,7 @@ from WebStudioUtil import *
 from WebStudioBase import *
 from WebStudioApi import *
 from WebStudioFiles import ReadWorkspaceFile, SafeJoin, WorkspaceDirectory, WriteWorkspaceFile
+from WebStudioStatic import PublicFilePath
 
 class PageMainHandler(BaseHandler):
     def get(self):
@@ -46,43 +45,24 @@ def _file_listing(directory, working_dir):
 
 
 class WorkspaceFileHandler(BaseHandler):
-    def _file_error(self, status, message):
-        self.response.set_status(status)
-        self.response.content_type = 'text/plain'
-        self.response.write(message)
-
     def _require_file_access(self, write=False):
-        password = os.environ.get('DSN_WEBSTUDIO_FILE_PASSWORD')
-        if not password:
-            self._file_error(403, 'WebStudio file editing and uploads are disabled.')
-            return False
-        if not isinstance(password, bytes):
-            password = password.encode('utf-8')
-        expected = base64.b64encode(b'webstudio:' + password)
-        scheme, _, credentials = self.request.headers.get('Authorization', '').partition(' ')
-        if (scheme.lower() != 'basic' or
-                not hmac.compare_digest(credentials.encode('ascii', 'replace'), expected)):
-            self.response.headers['WWW-Authenticate'] = 'Basic realm="WebStudio files"'
-            self._file_error(401, 'Sign in with the WebStudio file password.')
-            return False
-        if write and self.request.headers.get('Origin') != self.request.host_url:
-            self._file_error(403, 'File changes require a same-origin request.')
-            return False
-        return True
+        return self._require_operator_access(
+            'DSN_WEBSTUDIO_FILE_PASSWORD', 'WebStudio files',
+            'WebStudio file editing and uploads are disabled.', same_origin=write)
 
     def _workspace_directory(self, working_dir):
         return WorkspaceDirectory(working_dir, os.path.dirname(GetWebStudioDirPath()))
 
     def _file_io_error(self, error):
         if error.errno in (errno.ENOENT, errno.ENOTDIR):
-            self._file_error(404, 'The requested file or directory does not exist.')
+            self._text_error(404, 'The requested file or directory does not exist.')
         elif error.errno in (errno.EACCES, errno.EPERM):
-            self._file_error(403, 'The requested file or directory is not accessible.')
+            self._text_error(403, 'The requested file or directory is not accessible.')
         elif error.errno == errno.EEXIST:
-            self._file_error(409, 'The file already exists. Refresh and try again.')
+            self._text_error(409, 'The file already exists. Refresh and try again.')
         else:
             logging.exception('WebStudio file operation failed')
-            self._file_error(500, 'The file operation failed.')
+            self._text_error(500, 'The file operation failed.')
 
 
 class PageEditorHandler(WorkspaceFileHandler):
@@ -96,10 +76,10 @@ class PageEditorHandler(WorkspaceFileHandler):
             params = _file_listing(directory, working_dir)
             content = ReadWorkspaceFile(directory, file_name) if file_name else ''
         except UnicodeError:
-            self._file_error(400, 'The editor can only open UTF-8 text files.')
+            self._text_error(400, 'The editor can only open UTF-8 text files.')
             return
         except ValueError as error:
-            self._file_error(400, str(error))
+            self._text_error(400, str(error))
             return
         except (IOError, OSError) as error:
             self._file_io_error(error)
@@ -116,7 +96,7 @@ class PageEditorHandler(WorkspaceFileHandler):
         file_name = self.request.get('file_name')
         content = self.request.POST.get('content')
         if not isinstance(content, (bytes, type(u''))):
-            self._file_error(400, 'Submit the contents of the file as text.')
+            self._text_error(400, 'Submit the contents of the file as text.')
             return
         try:
             directory = self._workspace_directory(working_dir)
@@ -124,7 +104,7 @@ class PageEditorHandler(WorkspaceFileHandler):
                 content = content.encode('utf-8')
             WriteWorkspaceFile(directory, file_name, content)
         except ValueError as error:
-            self._file_error(400, str(error))
+            self._text_error(400, str(error))
             return
         except (IOError, OSError) as error:
             self._file_io_error(error)
@@ -139,6 +119,7 @@ class PageFileViewHandler(WorkspaceFileHandler):
     def _render_listing(self, directory, working_dir, root_dir, result=None):
         params = _file_listing(directory, working_dir)
         params['ROOT_DIR'] = root_dir
+        params['DOWNLOAD_ROOT'] = 'local/packages' if root_dir == 'local' else 'app'
         params['UPLOAD_ENABLED'] = root_dir == 'app' and bool(
             os.environ.get('DSN_WEBSTUDIO_FILE_PASSWORD'))
         params['RESPONSE'] = result
@@ -147,18 +128,14 @@ class PageFileViewHandler(WorkspaceFileHandler):
     def get(self):
         working_dir = self.request.get('working_dir')
         root_dir = self.request.get('root_dir') or 'app'
-        if root_dir == 'local':
-            root = os.path.join(GetWebStudioDirPath(), 'local')
-        elif root_dir == 'app':
-            root = os.getcwd()
-        else:
-            self._file_error(400, 'Select an application or local directory.')
+        if root_dir not in ('app', 'local'):
+            self._text_error(400, 'Select an application or packages directory.')
             return
 
         try:
-            self._render_listing(SafeJoin(root, working_dir), working_dir, root_dir)
+            self._render_listing(PublicFilePath(root_dir, working_dir), working_dir, root_dir)
         except ValueError as error:
-            self._file_error(400, str(error))
+            self._text_error(400, str(error))
         except (IOError, OSError) as error:
             self._file_io_error(error)
 
@@ -166,20 +143,20 @@ class PageFileViewHandler(WorkspaceFileHandler):
         if not self._require_file_access(write=True):
             return
         if self.request.get('root_dir') not in ('', 'app'):
-            self._file_error(400, 'Uploads are only available in the application workspace.')
+            self._text_error(400, 'Uploads are only available in the application workspace.')
             return
         working_dir = self.request.get('working_dir')
         try:
             directory = self._workspace_directory(working_dir)
             upload = self.request.POST.get('fileToUpload')
             if not getattr(upload, 'filename', None):
-                self._file_error(400, 'Choose a file to upload.')
+                self._text_error(400, 'Choose a file to upload.')
                 return
             WriteWorkspaceFile(directory, self.request.get('file_name'), upload.value,
                                allow_create=True)
             self._render_listing(directory, working_dir, 'app', 'success')
         except ValueError as error:
-            self._file_error(400, str(error))
+            self._text_error(400, str(error))
         except (IOError, OSError) as error:
             self._file_io_error(error)
 
@@ -242,9 +219,14 @@ class PageStoreHandler(BaseHandler):
 
         return webapp2.redirect('/store.html')
 
-class PageMulticmdHandler(BaseHandler):
+class PageMulticmdHandler(ScenarioHandler):
     def get(self):
-        self.render_template_Vue('multicmd.html')
+        storage_enabled = self.scenario_store is not None
+        if storage_enabled and not self._require_scenario_access():
+            return
+        if storage_enabled:
+            self.response.headers['X-Frame-Options'] = 'DENY'
+        self.render_template_Vue('multicmd.html', {'SCENARIO_STORAGE_ENABLED': storage_enabled})
 
 class PageServiceMetaHandler(BaseHandler):
     def get(self):

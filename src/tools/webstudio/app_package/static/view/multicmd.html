@@ -216,8 +216,12 @@ a:hover {
 
 <script type="x/template" id="modal-button-template">
 <button class="btn btn-warning" onclick="window.open('multicmd.html');">New {{scenario_name}}</button>
-<button class="btn btn-success" data-toggle="modal" data-target="#load-modal" @click='init'>Load {{scenario_name}}</button>
+{% if SCENARIO_STORAGE_ENABLED %}
+<button class="btn btn-success" @click='init'>Load {{scenario_name}}</button>
 <button class="btn btn-info" data-toggle="modal" data-target="#save-modal" >Save {{scenario_name}}</button>
+{% else %}
+<p>Saved scenarios are not configured on this server.</p>
+{% endif %}
 </script>
 
 <script type="x/template" id="machine-list">
